@@ -53,6 +53,10 @@ const FRENCH: &[(&str, &str)] = &[
     ("label turned", "étiquette tournée"),
     ("roll's", "du rouleau :"),
     ("Paper (the roll's)", "Papier (celui du rouleau)"),
+    ("in the queue", "en file d'attente"),
+    ("Print again:", "Imprimer encore"),
+    ("Shop logo on the label", "Logo du magasin sur l'étiquette"),
+    ("Type to search…", "Tapez pour chercher…"),
     ("Automatic", "Automatique"),
     ("label not turned", "étiquette non tournée"),
     // Fun labels

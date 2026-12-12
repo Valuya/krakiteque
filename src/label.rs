@@ -27,16 +27,36 @@ const FONT: f32 = 14.4;
 /// `barcode_size` of the Dymo report.
 const BARCODE_WIDTH: f32 = 45.5 * CSS_PX_PER_MM;
 const BARCODE_HEIGHT: f32 = 7.5 * CSS_PX_PER_MM;
+/// The last row (logo, reference, price): taller than Odoo's 1.5em, for a
+/// larger price.
+const ROW: f32 = FONT * 1.9;
+/// The price: Odoo sets it at 0.9em, hard to read from afar.
+const PRICE: f32 = FONT * 1.45;
+
+/// How labels are drawn, from the settings.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Style {
+    /// The shop's logo at the bottom left of product labels.
+    pub logo: bool,
+}
+
+/// The shop's logo, black on white.
+const LOGO: &[u8] = include_bytes!("../assets/logo/le-petit-napo.png");
+
+fn logo() -> &'static Bitmap {
+    static DECODED: std::sync::OnceLock<Bitmap> = std::sync::OnceLock::new();
+    DECODED.get_or_init(|| crate::fun::decode(LOGO).expect("embedded logo"))
+}
 
 /// Something to print on a label.
 pub trait Artwork: Send + Sync {
     /// The label, `width_mm` × `height_mm`, at `px_per_mm`.
-    fn render(&self, width_mm: f32, height_mm: f32, px_per_mm: f32) -> Bitmap;
+    fn render(&self, width_mm: f32, height_mm: f32, px_per_mm: f32, style: Style) -> Bitmap;
 }
 
 impl Artwork for LabelData {
-    fn render(&self, width_mm: f32, height_mm: f32, px_per_mm: f32) -> Bitmap {
-        render(self, width_mm, height_mm, px_per_mm)
+    fn render(&self, width_mm: f32, height_mm: f32, px_per_mm: f32, style: Style) -> Bitmap {
+        render(self, width_mm, height_mm, px_per_mm, style)
     }
 }
 
@@ -48,7 +68,7 @@ pub struct FunLabel {
 }
 
 impl Artwork for FunLabel {
-    fn render(&self, width_mm: f32, height_mm: f32, px_per_mm: f32) -> Bitmap {
+    fn render(&self, width_mm: f32, height_mm: f32, px_per_mm: f32, _: Style) -> Bitmap {
         let width = (width_mm * px_per_mm).round().max(1.0);
         let height = (height_mm * px_per_mm).round().max(1.0);
         let scale = px_per_mm / CSS_PX_PER_MM;
@@ -178,7 +198,7 @@ struct Painter {
 }
 
 /// Draws `data` on a label of `width_mm` × `height_mm` at `px_per_mm`.
-pub fn render(data: &LabelData, width_mm: f32, height_mm: f32, px_per_mm: f32) -> Bitmap {
+pub fn render(data: &LabelData, width_mm: f32, height_mm: f32, px_per_mm: f32, style: Style) -> Bitmap {
     let width = (width_mm * px_per_mm).round().max(1.0);
     let height = (height_mm * px_per_mm).round().max(1.0);
     // Another label size keeps the design's proportions, centred.
@@ -192,7 +212,7 @@ pub fn render(data: &LabelData, width_mm: f32, height_mm: f32, px_per_mm: f32) -
         regular: FontRef::try_from_slice(REGULAR).expect("embedded font"),
         bold: FontRef::try_from_slice(BOLD).expect("embedded font"),
     };
-    painter.label(data);
+    painter.label(data, style);
     let mut bitmap = painter.bitmap;
     for p in &mut bitmap.pixels {
         *p = if *p < 128 { 0 } else { 255 };
@@ -201,7 +221,7 @@ pub fn render(data: &LabelData, width_mm: f32, height_mm: f32, px_per_mm: f32) -
 }
 
 impl Painter {
-    fn label(&mut self, data: &LabelData) {
+    fn label(&mut self, data: &LabelData, style: Style) {
         let regular = self.regular.clone();
         let bold = self.bold.clone();
         let left = PAD;
@@ -226,7 +246,7 @@ impl Painter {
         // Product name, `line-height: 100%`, up to 3em high. Where Odoo cuts a
         // long name in the middle of a line, it is set a little smaller first,
         // then ends with "…" on the last whole line.
-        let name_height = (FONT * 3.0).min(bottom - FONT * 1.5 - y);
+        let name_height = (FONT * 3.0).min(bottom - ROW - y);
         let clip = Clip { left, top: y, right, bottom: y + name_height };
         let (size, lines) = fit_name(&regular, &data.name, right - left - 8.0, name_height - 1.0);
         for (i, line) in lines.iter().enumerate() {
@@ -235,25 +255,39 @@ impl Painter {
         }
         y += name_height;
 
-        // Last row: internal reference on the left, price on the right.
-        let row = FONT * 1.5;
+        // Last row: the logo if asked, the internal reference, and the price,
+        // larger than Odoo's, on the right.
+        let row = ROW;
         let clip = Clip { left, top: y, right, bottom: y + row };
-        if let Some(code) = data.default_code.as_deref().filter(|c| !c.is_empty()) {
-            let size = FONT * 0.6 * 0.875;
-            let column = Clip { right: left + (right - left) * 0.4, ..clip };
-            self.text(&regular, size, left + 4.0, baseline_of(&regular, size, y + 2.0, FONT * 0.6 * 1.5), code, column);
+        let mut x = left + 4.0;
+        if style.logo {
+            let image = logo();
+            let height = row - 1.0;
+            let width = height * image.width as f32 / image.height as f32;
+            let origin = self.origin;
+            let s = self.scale;
+            self.picture(image, (origin.0 + x * s, origin.1 + (y + 0.5) * s, width * s, height * s));
+            x += width + 4.0;
         }
+        // The price first: the reference gets the room it leaves.
+        let mut price_left = right - 4.0;
         if let Some(price) = &data.price {
-            let size = FONT * 0.9;
+            let size = PRICE;
             let parts = [(&price.prefix, size), (&price.whole, size), (&price.cents, size * 0.5), (&price.suffix, size)];
             let total: f32 = parts.iter().map(|(text, size)| width_of(&bold, *size, text)).sum();
             // `.o_label_price_small`: 2 mm to the right of the amount.
-            let mut x = right - 4.0 - PAD - total;
+            let mut px = right - 4.0 - PAD - total;
+            price_left = px;
             let baseline = baseline_of(&bold, size, y, row);
             for (text, part_size) in parts {
-                self.text(&bold, part_size, x, baseline, text, clip);
-                x += width_of(&bold, part_size, text);
+                self.text(&bold, part_size, px, baseline, text, clip);
+                px += width_of(&bold, part_size, text);
             }
+        }
+        if let Some(code) = data.default_code.as_deref().filter(|c| !c.is_empty()) {
+            let size = FONT * 0.6 * 0.875;
+            let column = Clip { left: x, right: price_left - 4.0, ..clip };
+            self.text(&regular, size, x, baseline_of(&regular, size, y + 2.0, FONT * 0.6 * 1.5), code, column);
         }
     }
 
@@ -443,7 +477,7 @@ mod tests {
 
     #[test]
     fn label_has_the_dymo_size_at_300_dpi() {
-        let bitmap = render(&LabelData::sample(), 57.0, 32.0, 300.0 / 25.4);
+        let bitmap = render(&LabelData::sample(), 57.0, 32.0, 300.0 / 25.4, Style::default());
         assert_eq!((bitmap.width, bitmap.height), (673, 378));
         assert!(bitmap.pixels.iter().all(|p| *p == 0 || *p == 255));
         assert!(black(&bitmap) > 5_000);
@@ -451,7 +485,7 @@ mod tests {
 
     #[test]
     fn nothing_is_drawn_in_the_margins() {
-        let bitmap = render(&LabelData::sample(), 57.0, 32.0, 300.0 / 25.4);
+        let bitmap = render(&LabelData::sample(), 57.0, 32.0, 300.0 / 25.4, Style::default());
         // 2 mm of padding all around, less a dot of rounding.
         let margin = (2.0 * 300.0 / 25.4) as u32 - 1;
         for y in 0..bitmap.height {
@@ -465,7 +499,7 @@ mod tests {
     #[test]
     fn ean13_modules_are_whole_dots() {
         let data = LabelData { barcode: Some("5412345678908".into()), ..LabelData::default() };
-        let bitmap = render(&data, 57.0, 32.0, 300.0 / 25.4);
+        let bitmap = render(&data, 57.0, 32.0, 300.0 / 25.4, Style::default());
         // A row across the bars: every run of black or white is a multiple of
         // the module width (5 dots at 300 dpi).
         let y = (4.0 * 300.0 / 25.4) as u32;
@@ -526,7 +560,7 @@ mod tests {
     #[test]
     fn fun_labels_fill_the_label() {
         let fun = FunLabel { drawing: Arc::new(ring()), text: String::new() };
-        let bitmap = fun.render(57.0, 32.0, 300.0 / 25.4);
+        let bitmap = fun.render(57.0, 32.0, 300.0 / 25.4, Style::default());
         assert_eq!((bitmap.width, bitmap.height), (673, 378));
         let ink: Vec<(u32, u32)> = (0..bitmap.height)
             .flat_map(|y| (0..bitmap.width).map(move |x| (x, y)))
@@ -547,7 +581,7 @@ mod tests {
 
     #[test]
     fn a_name_goes_under_the_drawing() {
-        let with = FunLabel { drawing: Arc::new(ring()), text: "Zoé".into() }.render(57.0, 32.0, 300.0 / 25.4);
+        let with = FunLabel { drawing: Arc::new(ring()), text: "Zoé".into() }.render(57.0, 32.0, 300.0 / 25.4, Style::default());
         let ink = |rows: std::ops::Range<u32>| {
             rows.flat_map(|y| (0..with.width).map(move |x| (x, y)))
                 .filter(|(x, y)| with.pixels[(y * with.width + x) as usize] == 0)
@@ -563,14 +597,14 @@ mod tests {
 
     #[test]
     fn other_sizes_keep_the_proportions() {
-        let bitmap = render(&LabelData::sample(), 89.0, 36.0, 300.0 / 25.4);
+        let bitmap = render(&LabelData::sample(), 89.0, 36.0, 300.0 / 25.4, Style::default());
         assert_eq!((bitmap.width, bitmap.height), (1051, 425));
         assert!(black(&bitmap) > 5_000);
     }
 
     #[test]
     fn rotation_swaps_the_sides() {
-        let bitmap = render(&LabelData::sample(), 57.0, 32.0, 8.0);
+        let bitmap = render(&LabelData::sample(), 57.0, 32.0, 8.0, Style::default());
         let turned = bitmap.rotated();
         assert_eq!((turned.width, turned.height), (bitmap.height, bitmap.width));
         assert_eq!(black(&turned), black(&bitmap));

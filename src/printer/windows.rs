@@ -277,7 +277,7 @@ pub fn print(printer: &str, art: &dyn Artwork, label: &LabelConfig, copies: u32)
     let fit = (across_mm / label.width_mm).min(along_mm / label.height_mm);
     let (width_mm, height_mm) = (label.width_mm * fit, label.height_mm * fit);
 
-    let bitmap = art.render(width_mm, height_mm, dpi_x.max(dpi_y) / 25.4);
+    let bitmap = art.render(width_mm, height_mm, dpi_x.max(dpi_y) / 25.4, label.style());
     let bitmap = if turned { bitmap.rotated() } else { bitmap };
     let (out_w_mm, out_h_mm) = if turned { (height_mm, width_mm) } else { (width_mm, height_mm) };
     let out_w = ((out_w_mm * dpi_x / 25.4).round() as i32).min(page_w);

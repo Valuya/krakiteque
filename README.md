@@ -12,7 +12,11 @@ Scan a product, its label comes out of the label printer. Nothing to click.
   drawn by the application, so a label takes a fraction of a second.
 - *Print automatically* (on by default): off, a scan shows the label first and
   Enter or the *Print* button prints it.
-- Printer and number of labels per scan are remembered. The last labels are
+- Printer and number of labels per scan are remembered.
+- Each click on *Print* queues one more job: click five times, get five.
+- Settings: the roll's paper, picked in a sorted list where typing a number
+  finds it (it also sets the label's size); the shop's logo at the bottom left
+  of the label, as an option. The last labels are
   listed, each with a button to print it again. An unknown code shows in red
   and beeps.
 - One program, Windows and Linux, in French or English after the system.

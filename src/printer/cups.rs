@@ -72,7 +72,7 @@ pub fn paper(printer: &str, label: &LabelConfig) -> Paper {
 
 pub fn print(printer: &str, art: &dyn Artwork, label: &LabelConfig, copies: u32) -> anyhow::Result<()> {
     static JOBS: AtomicU32 = AtomicU32::new(0);
-    let bitmap = art.render(label.width_mm, label.height_mm, label.dpi as f32 / 25.4);
+    let bitmap = art.render(label.width_mm, label.height_mm, label.dpi as f32 / 25.4, label.style());
     let document = if label.rotate {
         pdf::single_page(&bitmap.rotated(), label.height_mm, label.width_mm)
     } else {

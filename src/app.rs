@@ -90,6 +90,9 @@ struct Settings {
     /// The driver's paper ("" = automatic), and the label-sized ones it has.
     paper: String,
     papers: Vec<(String, (f32, f32))>,
+    /// What is typed to find a paper in the list.
+    paper_search: String,
+    logo: bool,
     check: Check,
 }
 
@@ -133,6 +136,9 @@ struct App {
     saved: Config,
     scan: String,
     busy: Option<String>,
+    /// Labels asked for and not printed yet: each click is one more job in
+    /// the worker's queue, printed in turn.
+    queued: u32,
     outcome: Outcome,
     shown: Option<(LabelData, egui::TextureHandle)>,
     printers: Vec<String>,
@@ -212,6 +218,7 @@ impl App {
             cfg,
             scan: String::new(),
             busy: None,
+            queued: 0,
             outcome: problem.map_or(Outcome::Idle, Outcome::Failed),
             shown: None,
             printers,
@@ -273,13 +280,31 @@ impl App {
             return;
         }
         let busy = format!("{} {code}…", tr("Looking up"));
+        if self.cfg.auto_print {
+            self.queued += 1;
+        }
         self.send(Job::Scan { code, print: self.cfg.auto_print }, self.cfg.clone(), Some(busy));
     }
 
     fn print_shown(&mut self) {
         if let Some((data, _)) = &self.shown {
             let data = data.clone();
-            self.send(Job::Print(data), self.cfg.clone(), Some(tr("Printing…").into()));
+            self.queue_print(data);
+        }
+    }
+
+    /// One more print job: clicking five times prints five times.
+    fn queue_print(&mut self, data: LabelData) {
+        self.queued += 1;
+        let busy = self.printing_text();
+        self.send(Job::Print(data), self.cfg.clone(), Some(busy));
+    }
+
+    fn printing_text(&self) -> String {
+        if self.queued > 1 {
+            format!("{} ({} {})", tr("Printing…"), self.queued, tr("in the queue"))
+        } else {
+            tr("Printing…").to_string()
         }
     }
 
@@ -313,7 +338,10 @@ impl App {
                     }
                 }
                 other => {
-                    self.busy = None;
+                    if matches!(other, Event::Printed(..) | Event::PrintFailed(..) | Event::Problem(_)) {
+                        self.queued = self.queued.saturating_sub(1);
+                    }
+                    self.busy = (self.queued > 0).then(|| self.printing_text());
                     self.apply(ctx, other);
                 }
             }
@@ -352,7 +380,7 @@ impl App {
 
     /// Shows the label as it is sent to the printer.
     fn show(&mut self, ctx: &egui::Context, data: LabelData) {
-        let bitmap = label::render(&data, self.cfg.label.width_mm, self.cfg.label.height_mm, PREVIEW_PX_PER_MM);
+        let bitmap = label::render(&data, self.cfg.label.width_mm, self.cfg.label.height_mm, PREVIEW_PX_PER_MM, self.cfg.label.style());
         let image = egui::ColorImage::from_gray([bitmap.width as usize, bitmap.height as usize], &bitmap.pixels);
         let texture = ctx.load_texture("label", image, egui::TextureOptions::LINEAR);
         self.shown = Some((data, texture));
@@ -407,7 +435,7 @@ impl App {
             let stale = dialog.preview.as_ref().is_none_or(|(drawn, name, _)| *drawn != i || *name != dialog.name);
             if stale {
                 let art = FunLabel { drawing: self.drawings[i].image.clone(), text: dialog.name.clone() };
-                let bitmap = art.render(self.cfg.label.width_mm, self.cfg.label.height_mm, PREVIEW_PX_PER_MM);
+                let bitmap = art.render(self.cfg.label.width_mm, self.cfg.label.height_mm, PREVIEW_PX_PER_MM, self.cfg.label.style());
                 let image = egui::ColorImage::from_gray([bitmap.width as usize, bitmap.height as usize], &bitmap.pixels);
                 let texture = ctx.load_texture("fun-label", image, egui::TextureOptions::LINEAR);
                 dialog.preview = Some((i, dialog.name.clone(), texture));
@@ -655,7 +683,14 @@ impl App {
                     ui.label(bold(&format!("✖  {message}"), 18.0).color(RED));
                 }
                 Outcome::Printed(copies) => {
-                    ui.label(bold(&format!("✔  {} — {}", tr("Printed"), labels(*copies)), 18.0).color(OLIVE));
+                    ui.horizontal(|ui| {
+                        ui.label(bold(&format!("✔  {} — {}", tr("Printed"), labels(*copies)), 18.0).color(OLIVE));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button(format!("{} {}", tr("Print again:"), labels(self.cfg.copies))).clicked() {
+                                action = Some(Action::PrintShown);
+                            }
+                        });
+                    });
                 }
                 Outcome::TestPrinted(printer, report) => {
                     let text = format!("✔  {} {}", tr("Test label printed on"), display(printer));
@@ -746,7 +781,7 @@ impl App {
             Some(Action::PrintShown) => self.print_shown(),
             Some(Action::Reprint(i)) => {
                 let data = self.history[i].data.clone();
-                self.send(Job::Print(data), self.cfg.clone(), Some(tr("Printing…").into()));
+                self.queue_print(data);
             }
             None => {}
         }
@@ -810,6 +845,7 @@ impl App {
                     (settings.width_mm, settings.height_mm) = (standard.width_mm, standard.height_mm);
                 }
             });
+            ui.checkbox(&mut settings.logo, tr("Shop logo on the label"));
             ui.checkbox(&mut settings.rotate, tr("Turn the label a quarter turn")).on_hover_text(tr(
                 "When the label comes out sideways and cut off: some drivers feed it the other way round.",
             ));
@@ -825,9 +861,20 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(tr("Paper (the roll's)"));
                 let shown = if settings.paper.is_empty() { tr("Automatic").to_string() } else { settings.paper.clone() };
-                egui::ComboBox::from_id_salt("paper").selected_text(shown).width(300.0).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut settings.paper, String::new(), tr("Automatic"));
-                    for (name, size) in &settings.papers {
+                egui::ComboBox::from_id_salt("paper").selected_text(shown).width(300.0).height(360.0).show_ui(ui, |ui| {
+                    // Type a number, the list keeps what matches.
+                    let search = ui.add(
+                        TextEdit::singleline(&mut settings.paper_search).hint_text(tr("Type to search…")).desired_width(f32::INFINITY),
+                    );
+                    if !search.has_focus() {
+                        search.request_focus();
+                    }
+                    ui.separator();
+                    let wanted = settings.paper_search.trim().to_lowercase();
+                    if wanted.is_empty() {
+                        ui.selectable_value(&mut settings.paper, String::new(), tr("Automatic"));
+                    }
+                    for (name, size) in settings.papers.iter().filter(|(name, _)| name.to_lowercase().contains(&wanted)) {
                         let text = format!("{name}  —  {} × {} mm", mm(size.0.min(size.1)), mm(size.0.max(size.1)));
                         if ui.selectable_label(settings.paper == *name, text).clicked() {
                             settings.paper = name.clone();
@@ -856,6 +903,7 @@ impl App {
         tried.label.height_mm = settings.height_mm;
         tried.label.rotate = settings.rotate;
         tried.label.paper = settings.paper.clone();
+        tried.label.logo = settings.logo;
         if check {
             settings.check = Check::Running;
         }
@@ -910,10 +958,23 @@ impl Settings {
             height_mm: cfg.label.height_mm,
             rotate: cfg.label.rotate,
             paper: cfg.label.paper.clone(),
-            papers: printer::papers(&cfg.printer),
+            papers: sorted_papers(printer::papers(&cfg.printer)),
+            paper_search: String::new(),
+            logo: cfg.label.logo,
             check: Check::NotRun,
         }
     }
+}
+
+/// Papers in a natural order: by their numbers as numbers ("30252" before
+/// "30336", "11354" before "30252"), then by name.
+fn sorted_papers(mut papers: Vec<(String, (f32, f32))>) -> Vec<(String, (f32, f32))> {
+    fn key(name: &str) -> (u64, String) {
+        let digits: String = name.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
+        (digits.parse().unwrap_or(u64::MAX), name.to_lowercase())
+    }
+    papers.sort_by_key(|(name, _)| key(name));
+    papers
 }
 
 /// A drawing to pick: its picture, its name, a thick border once picked.
