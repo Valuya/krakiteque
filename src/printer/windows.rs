@@ -1,5 +1,8 @@
 //! Windows: the label is drawn at the printer's own resolution and sent through
-//! GDI, on the paper size chosen in the printer's "Printing preferences".
+//! GDI. Like Chrome: on the printer's own paper when it is a label (a Dymo
+//! LabelWriter 550 sets it from the roll it holds, and will not take another),
+//! else on the driver's paper of the label's size; the label is turned to
+//! match the page and scaled to fill its printable area.
 
 use std::ptr::{null, null_mut};
 
@@ -7,8 +10,8 @@ use anyhow::bail;
 use windows_sys::Win32::Foundation::{GetLastError, POINT};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, CreateDCW, DEVMODEW, DIB_RGB_COLORS, DM_IN_BUFFER, DM_OUT_BUFFER,
-    DM_PAPERSIZE, DeleteDC, GetDeviceCaps, HDC, HORZRES, LOGPIXELSX, LOGPIXELSY, SRCCOPY, SetStretchBltMode,
-    StretchDIBits, VERTRES,
+    DM_PAPERLENGTH, DM_PAPERSIZE, DM_PAPERWIDTH, DMPAPER_USER, DeleteDC, GetDeviceCaps, HDC, HORZRES, LOGPIXELSX,
+    LOGPIXELSY, SRCCOPY, SetStretchBltMode, StretchDIBits, VERTRES,
 };
 use windows_sys::Win32::Graphics::Printing::{
     ClosePrinter, DocumentPropertiesW, EnumPrintersW, GetDefaultPrinterW, OpenPrinterW, PRINTER_ENUM_CONNECTIONS,
@@ -75,12 +78,25 @@ pub fn default_printer() -> Option<String> {
     }
 }
 
-/// The driver's paper of the label's size: its number and its name.
-fn label_paper(printer: &str, label: &LabelConfig) -> Option<(i16, String)> {
+/// A paper the driver offers: its number, its name, its size in mm.
+struct Sheet {
+    id: i16,
+    name: String,
+    size: (f32, f32),
+}
+
+impl Sheet {
+    fn describe(&self) -> String {
+        format!("{} ({:.0} × {:.0} mm)", self.name, self.size.0, self.size.1)
+    }
+}
+
+/// The papers the driver offers.
+fn sheets(printer: &str) -> Vec<Sheet> {
     let name = wide(printer);
     let count = unsafe { DeviceCapabilitiesW(name.as_ptr(), null(), DC_PAPERS, null_mut(), null()) };
     if count <= 0 {
-        return None;
+        return Vec::new();
     }
     let count = count as usize;
     let mut ids = vec![0u16; count];
@@ -92,25 +108,58 @@ fn label_paper(printer: &str, label: &LabelConfig) -> Option<(i16, String)> {
         DeviceCapabilitiesW(name.as_ptr(), null(), DC_PAPERSIZE, sizes.as_mut_ptr().cast(), null());
         DeviceCapabilitiesW(name.as_ptr(), null(), DC_PAPERNAMES, names.as_mut_ptr(), null());
     }
+    (0..count)
+        .map(|i| {
+            let raw = &names[i * 64..(i + 1) * 64];
+            let end = raw.iter().position(|c| *c == 0).unwrap_or(raw.len());
+            let name = String::from_utf16_lossy(&raw[..end]).trim().to_string();
+            Sheet {
+                id: ids[i] as i16,
+                name: if name.is_empty() { format!("#{}", ids[i]) } else { name },
+                // Sizes come in tenths of a millimetre.
+                size: (sizes[i].x as f32 / 10.0, sizes[i].y as f32 / 10.0),
+            }
+        })
+        .collect()
+}
+
+/// The driver's paper of the label's size.
+fn label_paper(printer: &str, label: &LabelConfig) -> Option<Sheet> {
     let wanted = (label.width_mm, label.height_mm);
-    // Sizes come in tenths of a millimetre.
-    let index = sizes.iter().position(|s| media::same_size((s.x as f32 / 10.0, s.y as f32 / 10.0), wanted))?;
-    let raw = &names[index * 64..(index + 1) * 64];
-    let end = raw.iter().position(|c| *c == 0).unwrap_or(raw.len());
-    let paper_name = String::from_utf16_lossy(&raw[..end]).trim().to_string();
-    Some((ids[index] as i16, if paper_name.is_empty() { format!("#{}", ids[index]) } else { paper_name }))
+    sheets(printer).into_iter().find(|s| media::same_size(s.size, wanted))
+}
+
+/// Labels are small; office paper is not. Address labels are 89 mm long.
+fn is_label(size: (f32, f32)) -> bool {
+    size.0 > 0.0 && size.1 > 0.0 && size.0.max(size.1) <= 120.0
+}
+
+/// The paper of the printer's own settings, when it is a label: on a
+/// LabelWriter 550, the roll it holds.
+fn own_label_paper(printer: &str) -> Option<Sheet> {
+    let settings = own_settings(printer)?;
+    let devmode = unsafe { &*settings.as_ptr().cast::<DEVMODEW>() };
+    let (id, width, length) = unsafe {
+        let paper = &devmode.Anonymous1.Anonymous1;
+        (paper.dmPaperSize, paper.dmPaperWidth, paper.dmPaperLength)
+    };
+    let sheet = if id as u32 == DMPAPER_USER && devmode.dmFields & (DM_PAPERWIDTH | DM_PAPERLENGTH) != 0 {
+        Sheet { id, name: "custom".into(), size: (width as f32 / 10.0, length as f32 / 10.0) }
+    } else {
+        sheets(printer).into_iter().find(|s| s.id == id)?
+    };
+    is_label(sheet.size).then_some(sheet)
 }
 
 pub fn paper(printer: &str, label: &LabelConfig) -> Paper {
-    match label_paper(printer, label) {
-        Some((_, name)) => Paper::Label(name),
+    match own_label_paper(printer).or_else(|| label_paper(printer, label)) {
+        Some(sheet) => Paper::Label(sheet.describe()),
         None => Paper::Default,
     }
 }
 
-/// The printer's own settings with the paper set to `paper`. u64 storage: the
-/// structure must be aligned, and drivers append their own data to it.
-fn settings_with_paper(printer: &str, paper: i16) -> Option<Vec<u64>> {
+/// The printer's own settings, as its "Printing preferences" hold them.
+fn own_settings(printer: &str) -> Option<Vec<u64>> {
     let name = wide(printer);
     let mut handle = PRINTER_HANDLE { Value: null_mut() };
     if unsafe { OpenPrinterW(name.as_ptr(), &mut handle, null()) } == 0 {
@@ -126,6 +175,23 @@ fn settings_with_paper(printer: &str, paper: i16) -> Option<Vec<u64>> {
         if DocumentPropertiesW(null_mut(), handle, name.as_ptr(), devmode, null(), DM_OUT_BUFFER) < 0 {
             return None;
         }
+        Some(buffer)
+    })();
+    unsafe { ClosePrinter(handle) };
+    settings
+}
+
+/// The printer's own settings with the paper set to `paper`. u64 storage: the
+/// structure must be aligned, and drivers append their own data to it.
+fn settings_with_paper(printer: &str, paper: i16) -> Option<Vec<u64>> {
+    let name = wide(printer);
+    let mut handle = PRINTER_HANDLE { Value: null_mut() };
+    if unsafe { OpenPrinterW(name.as_ptr(), &mut handle, null()) } == 0 {
+        return None;
+    }
+    let settings = (|| unsafe {
+        let mut buffer = own_settings(printer)?;
+        let devmode = buffer.as_mut_ptr().cast::<DEVMODEW>();
         (*devmode).dmFields |= DM_PAPERSIZE;
         (*devmode).Anonymous1.Anonymous1.dmPaperSize = paper;
         // Let the driver bring the rest of its settings in line.
@@ -150,8 +216,15 @@ impl Drop for Device {
 pub fn print(printer: &str, art: &dyn Artwork, label: &LabelConfig, copies: u32) -> anyhow::Result<()> {
     let name = wide(printer);
     // The printer's own settings, on the label's paper when its driver has it.
-    let paper = label_paper(printer, label);
-    let settings = paper.as_ref().and_then(|(id, _)| settings_with_paper(printer, *id));
+    // The roll's own paper first; else the driver's paper of the label's
+    // size; else whatever the printer is set to.
+    let (paper, settings) = match own_label_paper(printer) {
+        Some(sheet) => (format!("{} {}", tr("roll's"), sheet.describe()), own_settings(printer)),
+        None => match label_paper(printer, label) {
+            Some(sheet) => (sheet.describe(), settings_with_paper(printer, sheet.id)),
+            None => (tr("printer's default").to_string(), None),
+        },
+    };
     let devmode = settings.as_ref().map_or(null(), |s| s.as_ptr().cast::<DEVMODEW>());
     let device = Device(unsafe { CreateDCW(null(), name.as_ptr(), null(), devmode) });
     let hdc = device.0;
@@ -168,12 +241,12 @@ pub fn print(printer: &str, art: &dyn Artwork, label: &LabelConfig, copies: u32)
 
     // Drivers disagree on which side of a label is its width: turn the label
     // when the page is the other way round.
-    let turned = ((page_w_mm >= page_h_mm) != (label.width_mm >= label.height_mm)) != label.turn;
+    let turned = ((page_w_mm >= page_h_mm) != (label.width_mm >= label.height_mm)) != label.rotate;
     let orientation = settings.as_ref().map(|s| unsafe { (*s.as_ptr().cast::<DEVMODEW>()).Anonymous1.Anonymous1.dmOrientation });
     super::report(format!(
         "{}: {}; page {:.1} × {:.1} mm, {:.0} dpi; orientation {}; {}",
         tr("paper"),
-        paper.as_ref().map_or_else(|| tr("printer's default").to_string(), |(id, name)| format!("{name} (#{id})")),
+        paper,
         page_w_mm,
         page_h_mm,
         dpi_x,
@@ -185,8 +258,9 @@ pub fn print(printer: &str, art: &dyn Artwork, label: &LabelConfig, copies: u32)
         if turned { tr("label turned") } else { tr("label not turned") },
     ));
     let (across_mm, along_mm) = if turned { (page_h_mm, page_w_mm) } else { (page_w_mm, page_h_mm) };
-    // Never enlarge; shrink to the printable area when it is smaller.
-    let fit = (across_mm / label.width_mm).min(along_mm / label.height_mm).min(1.0);
+    // Fill the printable area, keeping the proportions: a roll of another
+    // size than the label's still gets the whole label.
+    let fit = (across_mm / label.width_mm).min(along_mm / label.height_mm);
     let (width_mm, height_mm) = (label.width_mm * fit, label.height_mm * fit);
 
     let bitmap = art.render(width_mm, height_mm, dpi_x.max(dpi_y) / 25.4);

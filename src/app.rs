@@ -86,7 +86,7 @@ struct Settings {
     odoo: OdooConfig,
     width_mm: f32,
     height_mm: f32,
-    turn: bool,
+    rotate: bool,
     check: Check,
 }
 
@@ -807,7 +807,7 @@ impl App {
                     (settings.width_mm, settings.height_mm) = (standard.width_mm, standard.height_mm);
                 }
             });
-            ui.checkbox(&mut settings.turn, tr("Turn the label a quarter turn")).on_hover_text(tr(
+            ui.checkbox(&mut settings.rotate, tr("Turn the label a quarter turn")).on_hover_text(tr(
                 "When the label comes out sideways and cut off: some drivers feed it the other way round.",
             ));
 
@@ -834,7 +834,7 @@ impl App {
         tried.odoo = settings.odoo.clone();
         tried.label.width_mm = settings.width_mm;
         tried.label.height_mm = settings.height_mm;
-        tried.label.turn = settings.turn;
+        tried.label.rotate = settings.rotate;
         if check {
             settings.check = Check::Running;
         }
@@ -887,7 +887,7 @@ impl Settings {
             odoo: cfg.odoo.clone(),
             width_mm: cfg.label.width_mm,
             height_mm: cfg.label.height_mm,
-            turn: cfg.label.turn,
+            rotate: cfg.label.rotate,
             check: Check::NotRun,
         }
     }
