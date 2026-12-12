@@ -1,0 +1,64 @@
+# Fun labels: drawings children can pick and print in the shop.
+# Every PNG is 1-bit black line art on white, cropped, ~600 px on its longest side,
+# meant to be scaled into a 57 x 32 mm Dymo 11354 label (673 x 378 px at 300 dpi).
+# Third-party drawings are CC0 (public domain dedication); converted to black and white
+# from the Wikimedia Commons render of the original.
+
+# The dino is the one from Yannick's own label "étiquette dino.pdf" (Inkscape, April 2025).
+# The drawing inside it is a raster clipart whose preview carried an "svg-png-pdf" caption
+# (marketplace style); its original author and licence are not recorded on the Drive.
+[[drawing]]
+file = "dino.png"
+name_fr = "Dino"
+name_en = "Dino"
+source = "Google Drive: étiquette dino.pdf (https://drive.google.com/file/d/1Ht_Dl5y915kMZawY4L6KC9HFLtxK_5MC/view)"
+license = "own"
+
+[[drawing]]
+file = "fusee.png"
+name_fr = "Fusée"
+name_en = "Rocket"
+source = "Wikimedia Commons: Cartoon space rocket.png, by Rygle, based on Purzen (https://commons.wikimedia.org/wiki/File:Cartoon_space_rocket.png)"
+license = "CC0"
+
+[[drawing]]
+file = "elephant.png"
+name_fr = "Éléphant"
+name_en = "Elephant"
+source = "Wikimedia Commons / openclipart: Lemmling-Cartoon-elephant.svg, by lemmling (https://commons.wikimedia.org/wiki/File:Lemmling-Cartoon-elephant.svg)"
+license = "CC0"
+
+[[drawing]]
+file = "hibou.png"
+name_fr = "Hibou"
+name_en = "Owl"
+source = "Wikimedia Commons: Owlet.svg, by Meric 2 (https://commons.wikimedia.org/wiki/File:Owlet.svg)"
+license = "CC0"
+
+[[drawing]]
+file = "vache.png"
+name_fr = "Vache"
+name_en = "Cow"
+source = "Wikimedia Commons / openclipart: Lemmling-Cartoon-cow.svg, by lemmling (https://commons.wikimedia.org/wiki/File:Lemmling-Cartoon-cow.svg)"
+license = "CC0"
+
+[[drawing]]
+file = "castor.png"
+name_fr = "Castor"
+name_en = "Beaver"
+source = "Wikimedia Commons / openclipart: Lemmling-Cartoon-beaver.svg, by lemmling (https://commons.wikimedia.org/wiki/File:Lemmling-Cartoon-beaver.svg)"
+license = "CC0"
+
+[[drawing]]
+file = "morse.png"
+name_fr = "Morse"
+name_en = "Walrus"
+source = "Wikimedia Commons / openclipart: Lemmling walrus.svg, by StudioFibonacci (https://commons.wikimedia.org/wiki/File:Lemmling_walrus.svg)"
+license = "CC0"
+
+[[drawing]]
+file = "champignon.png"
+name_fr = "Champignon"
+name_en = "Mushroom"
+source = "Wikimedia Commons / openclipart: Lemmling-Mushroom-house.svg, by lemmling (https://commons.wikimedia.org/wiki/File:Lemmling-Mushroom-house.svg)"
+license = "CC0"

@@ -119,6 +119,28 @@ sharp. A product without barcode gets a label without one.
 The price is the product's sales price (`lst_price`), as on Odoo's label
 printed without a pricelist.
 
+## Fun labels
+
+For the children who come to the shop: the *★ Fun label* button opens a
+window where they pick a drawing, may type their first name, and print it.
+The label shows the drawing as large as it fits, with the name under it, and
+the window shows it exactly as it will come out.
+
+The drawings live in `assets/fun/`, listed in `assets/fun/fun.toml`, and are
+built into the program:
+
+```toml
+[[drawing]]
+file = "dino.png"          # black on white (or transparent); greys are
+name_fr = "Dino"           # thresholded, colours turned to grey first
+name_en = "Dino"
+source = "where it comes from"
+license = "own"
+```
+
+To add one, drop the PNG there, add its entry, and release. Without
+`fun.toml` the button is not shown.
+
 ## Command line
 
 ```
@@ -139,7 +161,12 @@ nothing there, but still do their work.
 
 For trials: `KRAKITEQUE_DRY_RUN=1` does everything but send the label to the
 printer; `KRAKITEQUE_LANG=fr` or `en` forces the language;
-`KRAKITEQUE_CONFIG=path` uses another settings file.
+`KRAKITEQUE_CONFIG=path` uses another settings file. To check the window:
+`KRAKITEQUE_SCAN=CODE` scans a code at start-up, `KRAKITEQUE_FUN=2:Zoé` opens
+the fun-label window with the second drawing and that name, and
+`KRAKITEQUE_SNAPSHOT=file.png` saves a picture of the window after a few
+seconds, then quits. At build time, `KRAKITEQUE_FUN_DIR=folder` takes the
+drawings from another folder than `assets/fun/`.
 
 ## Develop
 
@@ -149,7 +176,8 @@ cargo run
 cargo check --target x86_64-pc-windows-msvc   # the Windows code, from Linux
 ```
 
-`src/label.rs` draws the label, `src/printer/` holds the two ways to print,
+`src/label.rs` draws the labels, `src/fun.rs` holds the drawings,
+`src/printer/` holds the two ways to print,
 `src/odoo.rs` talks to Odoo's JSON-2 API, `src/app.rs` is the window.
 
 To release: bump `version` in `Cargo.toml`, tag `vX.Y.Z` and push the tag. The

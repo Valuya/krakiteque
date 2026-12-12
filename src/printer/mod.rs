@@ -14,7 +14,7 @@ use windows as system;
 
 use crate::config::LabelConfig;
 use crate::i18n::tr;
-use crate::label::LabelData;
+use crate::label::Artwork;
 
 /// Names of the installed printers.
 pub fn list() -> Vec<String> {
@@ -38,6 +38,8 @@ pub enum Paper {
     /// A paper size of the label's size, by its name in the driver: used.
     Label(String),
     /// No such paper, but the driver takes any size: the label's is asked.
+    /// Only CUPS says so; on Windows a driver's sizes are a fixed list.
+    #[cfg_attr(windows, allow(dead_code))]
     Custom,
     /// Neither: the printer's default paper, the label scaled to fit it.
     Default,
@@ -60,13 +62,13 @@ pub fn is_label_printer(name: &str) -> bool {
 }
 
 /// Prints `copies` labels of `data` on `printer`.
-pub fn print(printer: &str, data: &LabelData, label: &LabelConfig, copies: u32) -> anyhow::Result<()> {
+pub fn print(printer: &str, art: &dyn Artwork, label: &LabelConfig, copies: u32) -> anyhow::Result<()> {
     anyhow::ensure!(!printer.trim().is_empty(), "{}", tr("no printer selected"));
     // To try the application without a label printer at hand.
     if std::env::var_os("KRAKITEQUE_DRY_RUN").is_some() {
         return Ok(());
     }
-    system::print(printer, data, label, copies.max(1))
+    system::print(printer, art, label, copies.max(1))
 }
 
 /// An audible "that did not work": whoever scans is not looking at the screen.

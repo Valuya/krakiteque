@@ -6,6 +6,8 @@
 //! Sizes below are the report's CSS pixels (96 per inch); the drawing is scaled
 //! to the printer's resolution, and to the label size if it is not 57 × 32.
 
+use std::sync::Arc;
+
 use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont, point};
 
 use crate::barcode;
@@ -25,6 +27,65 @@ const FONT: f32 = 14.4;
 /// `barcode_size` of the Dymo report.
 const BARCODE_WIDTH: f32 = 45.5 * CSS_PX_PER_MM;
 const BARCODE_HEIGHT: f32 = 7.5 * CSS_PX_PER_MM;
+
+/// Something to print on a label.
+pub trait Artwork: Send + Sync {
+    /// The label, `width_mm` × `height_mm`, at `px_per_mm`.
+    fn render(&self, width_mm: f32, height_mm: f32, px_per_mm: f32) -> Bitmap;
+}
+
+impl Artwork for LabelData {
+    fn render(&self, width_mm: f32, height_mm: f32, px_per_mm: f32) -> Bitmap {
+        render(self, width_mm, height_mm, px_per_mm)
+    }
+}
+
+/// A fun label, for children: a drawing, with their first name under it.
+#[derive(Clone)]
+pub struct FunLabel {
+    pub drawing: Arc<Bitmap>,
+    pub text: String,
+}
+
+impl Artwork for FunLabel {
+    fn render(&self, width_mm: f32, height_mm: f32, px_per_mm: f32) -> Bitmap {
+        let width = (width_mm * px_per_mm).round().max(1.0);
+        let height = (height_mm * px_per_mm).round().max(1.0);
+        let scale = px_per_mm / CSS_PX_PER_MM;
+        let mut painter = Painter {
+            bitmap: Bitmap::new(width as u32, height as u32),
+            scale,
+            origin: (0.0, 0.0),
+            regular: FontRef::try_from_slice(REGULAR).expect("embedded font"),
+            bold: FontRef::try_from_slice(BOLD).expect("embedded font"),
+        };
+        let pad = 2.0 * px_per_mm;
+        let text = self.text.trim();
+        // A quarter of the label for the name, the rest for the drawing.
+        let band = if text.is_empty() { 0.0 } else { (height - 2.0 * pad) * 0.27 };
+        let gap = if text.is_empty() { 0.0 } else { px_per_mm };
+        painter.picture(&self.drawing, (pad, pad, width - 2.0 * pad, height - 2.0 * pad - band - gap));
+        if !text.is_empty() {
+            let bold = painter.bold.clone();
+            let (label_w, label_h) = (width / scale, height / scale);
+            let (room, band) = ((width - 2.0 * pad) / scale, band / scale);
+            let mut size = band * 0.95;
+            while size > 4.0 && width_of(&bold, size, text) > room {
+                size *= 0.95;
+            }
+            let x = (label_w - width_of(&bold, size, text)) / 2.0;
+            let top = label_h - pad / scale - band;
+            let clip = Clip { left: 0.0, top: 0.0, right: label_w, bottom: label_h };
+            painter.text(&bold, size, x, baseline_of(&bold, size, top, band), text, clip);
+        }
+        let mut bitmap = painter.bitmap;
+        // A higher cut than for text: thin lines of a shrunk drawing stay.
+        for p in &mut bitmap.pixels {
+            *p = if *p < 170 { 0 } else { 255 };
+        }
+        bitmap
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct LabelData {
@@ -71,7 +132,7 @@ pub struct Bitmap {
 }
 
 impl Bitmap {
-    fn new(width: u32, height: u32) -> Bitmap {
+    pub fn new(width: u32, height: u32) -> Bitmap {
         Bitmap { width, height, pixels: vec![255; (width * height) as usize] }
     }
 
@@ -193,6 +254,38 @@ impl Painter {
             for (text, part_size) in parts {
                 self.text(&bold, part_size, x, baseline, text, clip);
                 x += width_of(&bold, part_size, text);
+            }
+        }
+    }
+
+    /// `image`, as large as fits in the area `(x, y, width, height)` (device
+    /// pixels), centred. Shrinking averages the pixels each dot covers.
+    fn picture(&mut self, image: &Bitmap, (x, y, width, height): (f32, f32, f32, f32)) {
+        if image.width == 0 || image.height == 0 || width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let fit = (width / image.width as f32).min(height / image.height as f32);
+        let (w, h) = ((image.width as f32 * fit).round() as u32, (image.height as f32 * fit).round() as u32);
+        let (x0, y0) = ((x + (width - w as f32) / 2.0).round() as i64, (y + (height - h as f32) / 2.0).round() as i64);
+        let span = |d: u32, max: u32| {
+            let from = ((d as f32 / fit).floor() as u32).min(max - 1);
+            let to = (((d + 1) as f32 / fit).ceil() as u32).clamp(from + 1, max);
+            from..to
+        };
+        for dy in 0..h {
+            let rows = span(dy, image.height);
+            for dx in 0..w {
+                let columns = span(dx, image.width);
+                let (mut sum, mut count) = (0u32, 0u32);
+                for sy in rows.clone() {
+                    let row = (sy * image.width) as usize;
+                    for sx in columns.clone() {
+                        sum += image.pixels[row + sx as usize] as u32;
+                        count += 1;
+                    }
+                }
+                let grey = sum as f32 / count as f32;
+                self.darken(x0 + dx as i64, y0 + dy as i64, 1.0 - grey / 255.0);
             }
         }
     }
@@ -415,6 +508,58 @@ mod tests {
         assert_eq!(size, FONT * 0.8);
         assert!(lines.last().unwrap().ends_with('…'));
         assert!(lines.iter().all(|l| width_of(&font, size, l) <= 190.0));
+    }
+
+    /// A black ring on white, 200 × 100.
+    fn ring() -> Bitmap {
+        let mut image = Bitmap::new(200, 100);
+        for y in 0..100 {
+            for x in 0..200 {
+                let d = (((x as f32 - 100.0) / 2.0).powi(2) + (y as f32 - 50.0).powi(2)).sqrt();
+                if (35.0..45.0).contains(&d) {
+                    image.pixels[(y * 200 + x) as usize] = 0;
+                }
+            }
+        }
+        image
+    }
+
+    #[test]
+    fn fun_labels_fill_the_label() {
+        let fun = FunLabel { drawing: Arc::new(ring()), text: String::new() };
+        let bitmap = fun.render(57.0, 32.0, 300.0 / 25.4);
+        assert_eq!((bitmap.width, bitmap.height), (673, 378));
+        let ink: Vec<(u32, u32)> = (0..bitmap.height)
+            .flat_map(|y| (0..bitmap.width).map(move |x| (x, y)))
+            .filter(|(x, y)| bitmap.pixels[(y * bitmap.width + x) as usize] == 0)
+            .collect();
+        // A 2:1 drawing in the 625 × 331 dots inside the padding: limited by
+        // the width (×3.12), so 625 × 312, centred both ways.
+        let top = ink.iter().map(|p| p.1).min().unwrap();
+        let bottom = ink.iter().map(|p| p.1).max().unwrap();
+        let left = ink.iter().map(|p| p.0).min().unwrap();
+        let right = ink.iter().map(|p| p.0).max().unwrap();
+        // The ring spans rows 5..95 and columns 10..190 of its picture.
+        assert!((bottom - top) as f32 > 0.88 * 312.0, "{top}..{bottom}");
+        assert!((right - left) as f32 > 0.88 * 625.0, "{left}..{right}");
+        assert!((top as i64 + bottom as i64 - 378).abs() <= 4, "not centred: {top}..{bottom}");
+        assert!((left as i64 + right as i64 - 673).abs() <= 4, "not centred: {left}..{right}");
+    }
+
+    #[test]
+    fn a_name_goes_under_the_drawing() {
+        let with = FunLabel { drawing: Arc::new(ring()), text: "Zoé".into() }.render(57.0, 32.0, 300.0 / 25.4);
+        let ink = |rows: std::ops::Range<u32>| {
+            rows.flat_map(|y| (0..with.width).map(move |x| (x, y)))
+                .filter(|(x, y)| with.pixels[(y * with.width + x) as usize] == 0)
+                .count()
+        };
+        // 2 mm padding (24 dots), a band of 27 % of the rest (89) for the
+        // name, 1 mm (12) of gap above it, the drawing above that.
+        let band_top = 378 - 24 - 89;
+        assert_eq!(ink(band_top - 10..band_top - 1), 0, "the gap is not empty");
+        assert!(ink(band_top..378 - 24) > 1_000, "no name");
+        assert!(ink(24..band_top - 12) > 1_000, "no drawing");
     }
 
     #[test]

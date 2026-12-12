@@ -1,6 +1,6 @@
 [package]
 name = "krakiteque"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Scan a product barcode, print its label straight to the label printer (Odoo products)"
 repository = "https://github.com/Valuya/krakiteque"
@@ -32,6 +32,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Diagnostics_Debug",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[build-dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.1.8"
 
 [profile.release]
 opt-level = 2

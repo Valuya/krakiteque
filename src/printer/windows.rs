@@ -24,7 +24,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONHAND;
 use super::{Paper, media};
 use crate::config::LabelConfig;
 use crate::i18n::tr;
-use crate::label::{self, Bitmap, LabelData};
+use crate::label::{Artwork, Bitmap};
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -147,7 +147,7 @@ impl Drop for Device {
     }
 }
 
-pub fn print(printer: &str, data: &LabelData, label: &LabelConfig, copies: u32) -> anyhow::Result<()> {
+pub fn print(printer: &str, art: &dyn Artwork, label: &LabelConfig, copies: u32) -> anyhow::Result<()> {
     let name = wide(printer);
     // The printer's own settings, on the label's paper when its driver has it.
     let settings = label_paper(printer, label).and_then(|(paper, _)| settings_with_paper(printer, paper));
@@ -173,7 +173,7 @@ pub fn print(printer: &str, data: &LabelData, label: &LabelConfig, copies: u32) 
     let fit = (across_mm / label.width_mm).min(along_mm / label.height_mm).min(1.0);
     let (width_mm, height_mm) = (label.width_mm * fit, label.height_mm * fit);
 
-    let bitmap = label::render(data, width_mm, height_mm, dpi_x.max(dpi_y) / 25.4);
+    let bitmap = art.render(width_mm, height_mm, dpi_x.max(dpi_y) / 25.4);
     let bitmap = if turned { bitmap.rotated() } else { bitmap };
     let (out_w_mm, out_h_mm) = if turned { (height_mm, width_mm) } else { (width_mm, height_mm) };
     let out_w = ((out_w_mm * dpi_x / 25.4).round() as i32).min(page_w);

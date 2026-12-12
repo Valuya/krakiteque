@@ -9,6 +9,7 @@
 mod app;
 mod barcode;
 mod config;
+mod fun;
 mod i18n;
 mod label;
 mod odoo;

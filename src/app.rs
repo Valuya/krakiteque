@@ -7,13 +7,14 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui::{
-    self, Align, Button, Color32, CornerRadius, FontData, FontFamily, FontId, Frame, Key, Label, Layout, Margin,
-    RichText, Shadow, Stroke, TextEdit, TextStyle, Vec2,
+    self, Align, Align2, Button, Color32, CornerRadius, FontData, FontFamily, FontId, Frame, Key, Label, Layout,
+    Margin, Rect, RichText, Sense, Shadow, Stroke, StrokeKind, TextEdit, TextStyle, Vec2,
 };
 
 use crate::config::{self, Config, LabelConfig, OdooConfig};
+use crate::fun;
 use crate::i18n::{labels, tr};
-use crate::label::{self, LabelData};
+use crate::label::{self, Artwork, Bitmap, FunLabel, LabelData};
 use crate::odoo::Client;
 use crate::printer::{self, Paper};
 use crate::station::{self, Lookup};
@@ -46,6 +47,7 @@ enum Job {
     Print(LabelData),
     TestPrint,
     Check,
+    PrintFun(FunLabel),
 }
 
 enum Event {
@@ -55,6 +57,8 @@ enum Event {
     TestPrinted(String),
     Checked(Result<u64, String>),
     Problem(String),
+    FunPrinted,
+    FunFailed(String),
 }
 
 /// What the result card shows.
@@ -89,6 +93,29 @@ struct Entry {
     copies: u32,
 }
 
+/// A drawing children can pick, ready to show and to print.
+struct Choice {
+    name: &'static str,
+    image: Arc<Bitmap>,
+    thumbnail: egui::TextureHandle,
+}
+
+/// The fun-label dialog, while it is open.
+struct FunDialog {
+    selected: Option<usize>,
+    name: String,
+    /// The label as it will print, and what it was drawn from.
+    preview: Option<(usize, String, egui::TextureHandle)>,
+    state: FunState,
+}
+
+enum FunState {
+    Choosing,
+    Printing,
+    Printed,
+    Failed(String),
+}
+
 /// Something clicked inside a drawing closure, done once it is over.
 enum Action {
     OpenSettings,
@@ -108,6 +135,8 @@ struct App {
     paper_key: (String, i32, i32),
     history: Vec<Entry>,
     settings: Option<Settings>,
+    drawings: Vec<Choice>,
+    fun: Option<FunDialog>,
     jobs: Sender<(Job, Config)>,
     events: Receiver<Event>,
     /// Debug aid: KRAKITEQUE_SNAPSHOT=file.png saves a picture of the
@@ -147,6 +176,10 @@ fn handle(job: Job, cfg: &Config, client: &mut Client) -> Event {
             Err(e) => Event::Problem(format!("{e:#}")),
         },
         Job::Check => Event::Checked(client.check().map_err(|e| format!("{e:#}"))),
+        Job::PrintFun(art) => match printer::print(&cfg.printer, &art, &cfg.label, 1) {
+            Ok(()) => Event::FunPrinted,
+            Err(e) => Event::FunFailed(format!("{e:#}")),
+        },
     }
 }
 
@@ -180,6 +213,8 @@ impl App {
             paper: Paper::Default,
             paper_key: (String::new(), -1, -1),
             history: Vec::new(),
+            drawings: Vec::new(),
+            fun: None,
             jobs,
             events,
             snapshot: std::env::var_os("KRAKITEQUE_SNAPSHOT").map(Into::into),
@@ -189,6 +224,16 @@ impl App {
         if let Ok(code) = std::env::var("KRAKITEQUE_SCAN") {
             app.scan = code;
             app.submit_scan();
+        }
+        // Debug aid: open the fun-label dialog, with this drawing picked
+        // (a number, from 1) and this name.
+        if let Ok(pick) = std::env::var("KRAKITEQUE_FUN") {
+            app.open_fun(&cc.egui_ctx);
+            if let Some(dialog) = &mut app.fun {
+                let mut parts = pick.splitn(2, ':');
+                dialog.selected = parts.next().and_then(|n| n.parse::<usize>().ok()).and_then(|n| n.checked_sub(1)).filter(|&i| i < app.drawings.len());
+                dialog.name = parts.next().unwrap_or_default().to_string();
+            }
         }
         app
     }
@@ -250,6 +295,18 @@ impl App {
                         };
                     }
                 }
+                Event::FunPrinted | Event::FunFailed(_) => {
+                    let failed = matches!(event, Event::FunFailed(_));
+                    if failed {
+                        printer::alert();
+                    }
+                    if let Some(dialog) = &mut self.fun {
+                        dialog.state = match event {
+                            Event::FunFailed(message) => FunState::Failed(message),
+                            _ => FunState::Printed,
+                        };
+                    }
+                }
                 other => {
                     self.busy = None;
                     self.apply(ctx, other);
@@ -284,7 +341,7 @@ impl App {
                 self.shown = None;
                 self.outcome = Outcome::Failed(message);
             }
-            Event::Checked(_) => {}
+            Event::Checked(_) | Event::FunPrinted | Event::FunFailed(_) => {}
         }
     }
 
@@ -298,6 +355,7 @@ impl App {
 
     fn header(&mut self, ui: &mut egui::Ui) {
         let mut open = false;
+        let mut fun = false;
         egui::Panel::top("header")
             .frame(Frame::new().fill(NAVY).inner_margin(Margin::symmetric(18, 12)))
             .show_separator_line(false)
@@ -308,11 +366,132 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let text = RichText::new(format!("⚙  {}", tr("Settings"))).color(Color32::WHITE);
                         open = ui.add(Button::new(text).fill(NAVY_SOFT).stroke(Stroke::NONE)).clicked();
+                        if !fun::DRAWINGS.is_empty() {
+                            let text = bold(&format!("★  {}", tr("Fun label")), 15.0).color(Color32::WHITE);
+                            fun = ui.add(Button::new(text).fill(OLIVE).stroke(Stroke::NONE)).clicked();
+                        }
                     });
                 });
             });
         if open {
             self.open_settings();
+        }
+        if fun {
+            self.open_fun(ui.ctx());
+        }
+    }
+
+    fn open_fun(&mut self, ctx: &egui::Context) {
+        // Decoded once, the first time.
+        if self.drawings.is_empty() {
+            for drawing in fun::DRAWINGS {
+                let Ok(image) = drawing.decode() else { continue };
+                let size = [image.width as usize, image.height as usize];
+                let thumbnail = ctx.load_texture(drawing.name_en, egui::ColorImage::from_gray(size, &image.pixels), egui::TextureOptions::LINEAR);
+                self.drawings.push(Choice { name: drawing.name(), image: Arc::new(image), thumbnail });
+            }
+        }
+        self.fun = Some(FunDialog { selected: None, name: String::new(), preview: None, state: FunState::Choosing });
+    }
+
+    /// For children: pick a drawing, add a first name, print. Big targets,
+    /// few words, the label shown as it will come out.
+    fn fun_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.fun else { return };
+        if let Some(i) = dialog.selected {
+            let stale = dialog.preview.as_ref().is_none_or(|(drawn, name, _)| *drawn != i || *name != dialog.name);
+            if stale {
+                let art = FunLabel { drawing: self.drawings[i].image.clone(), text: dialog.name.clone() };
+                let bitmap = art.render(self.cfg.label.width_mm, self.cfg.label.height_mm, PREVIEW_PX_PER_MM);
+                let image = egui::ColorImage::from_gray([bitmap.width as usize, bitmap.height as usize], &bitmap.pixels);
+                let texture = ctx.load_texture("fun-label", image, egui::TextureOptions::LINEAR);
+                dialog.preview = Some((i, dialog.name.clone(), texture));
+            }
+        }
+        let (mut print, mut close) = (false, false);
+        let drawings = &self.drawings;
+        let has_printer = !self.cfg.printer.is_empty();
+        // As wide as the window allows, up to 640.
+        let width = (ctx.content_rect().width() - 2.0 * 24.0 - 40.0).clamp(300.0, 640.0);
+        egui::Modal::new(egui::Id::new("fun")).frame(card(CARD, LINE).inner_margin(Margin::same(24))).show(ctx, |ui| {
+            ui.set_width(width);
+            ui.vertical_centered(|ui| ui.label(bold(tr("Pick your drawing!"), 30.0).color(NAVY)));
+            ui.add_space(12.0);
+            // Whole rows of tiles at least 130 wide, filling the width.
+            const GAP: f32 = 12.0;
+            let per_row = (((width + GAP) / (130.0 + GAP)).floor() as usize).max(1);
+            let tile_width = (width - GAP * (per_row - 1) as f32) / per_row as f32;
+            for row in drawings.chunks(per_row).enumerate() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(GAP);
+                    for (j, choice) in row.1.iter().enumerate() {
+                        let i = row.0 * per_row + j;
+                        if tile(ui, choice, tile_width, dialog.selected == Some(i)).clicked() {
+                            dialog.selected = Some(i);
+                            dialog.state = FunState::Choosing;
+                        }
+                    }
+                });
+                ui.add_space(GAP - ui.spacing().item_spacing.y);
+            }
+            ui.add_space(8.0);
+            ui.allocate_ui_with_layout(Vec2::new(width, 44.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.label(bold(tr("Your name (if you like)"), 20.0).color(NAVY));
+                let field = TextEdit::singleline(&mut dialog.name)
+                    .char_limit(20)
+                    .font(FontId::proportional(24.0))
+                    .margin(Margin::symmetric(10, 6));
+                if ui.add_sized([ui.available_width().min(280.0), 44.0], field).changed() {
+                    dialog.state = FunState::Choosing;
+                }
+            });
+            if let Some((_, _, texture)) = &dialog.preview {
+                ui.add_space(16.0);
+                ui.vertical_centered(|ui| {
+                    let size = texture.size_vec2() * (340.0 / texture.size_vec2().x);
+                    Frame::new()
+                        .fill(Color32::WHITE)
+                        .stroke(Stroke::new(1.0, LINE))
+                        .corner_radius(8)
+                        .shadow(Shadow { offset: [0, 3], blur: 12, spread: 0, color: Color32::from_black_alpha(28) })
+                        .show(ui, |ui| {
+                            ui.add(egui::Image::from_texture(texture).fit_to_exact_size(size).corner_radius(8));
+                        });
+                });
+            }
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                match &dialog.state {
+                    FunState::Choosing => {}
+                    FunState::Printing => {
+                        ui.add(egui::Spinner::new().size(22.0).color(TEAL));
+                        ui.label(bold(tr("Printing…"), 20.0).color(MUTED));
+                    }
+                    FunState::Printed => {
+                        ui.label(bold(&format!("✔  {}", tr("Printed, here it comes!")), 22.0).color(OLIVE));
+                    }
+                    FunState::Failed(message) => {
+                        ui.add(Label::new(RichText::new(format!("✖  {message}")).color(RED)).wrap());
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let ready = dialog.selected.is_some() && has_printer && !matches!(dialog.state, FunState::Printing);
+                    let button = Button::new(bold(&format!("★  {}", tr("Print my label!")), 22.0).color(Color32::WHITE))
+                        .fill(OLIVE)
+                        .min_size(Vec2::new(0.0, 56.0));
+                    print = ui.add_enabled(ready, button).clicked();
+                    close = ui.add(Button::new(bold(tr("Close"), 17.0)).min_size(Vec2::new(0.0, 56.0))).clicked()
+                        || ui.input(|i| i.key_pressed(Key::Escape));
+                });
+            });
+        });
+        if print && let Some(i) = dialog.selected {
+            let art = FunLabel { drawing: self.drawings[i].image.clone(), text: dialog.name.trim().to_string() };
+            dialog.state = FunState::Printing;
+            let _ = self.jobs.send((Job::PrintFun(art), self.cfg.clone()));
+        }
+        if close {
+            self.fun = None;
         }
     }
 
@@ -359,7 +538,7 @@ impl App {
                 self.submit_scan();
             }
             // Keep the field ready for the scanner whatever was clicked last.
-            if self.settings.is_none() {
+            if self.settings.is_none() && self.fun.is_none() {
                 edit.request_focus();
             }
 
@@ -699,6 +878,27 @@ impl Settings {
     }
 }
 
+/// A drawing to pick: its picture, its name, a thick border once picked.
+fn tile(ui: &mut egui::Ui, choice: &Choice, width: f32, selected: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 118.0), Sense::click());
+    let (fill, stroke) = if selected {
+        (Color32::WHITE, Stroke::new(4.0, TEAL))
+    } else if response.hovered() {
+        (Color32::WHITE, Stroke::new(2.0, NAVY_SOFT))
+    } else {
+        (Color32::WHITE, Stroke::new(1.0, LINE))
+    };
+    ui.painter().rect(rect, CornerRadius::same(12), fill, stroke, StrokeKind::Inside);
+    let room = Vec2::new(rect.width() - 24.0, 76.0);
+    let size = choice.thumbnail.size_vec2();
+    let fitted = size * (room.x / size.x).min(room.y / size.y);
+    let image = Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 10.0 + room.y / 2.0), fitted);
+    egui::Image::from_texture(&choice.thumbnail).paint_at(ui, image);
+    let name = FontId::new(16.0, FontFamily::Name(BOLD.into()));
+    ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - 10.0), Align2::CENTER_BOTTOM, choice.name, name, INK);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn language_choice(ui: &mut egui::Ui, lang: &mut String) {
     let mut choices = vec![
         (String::new(), tr("Language of the Odoo user").to_string()),
@@ -733,6 +933,7 @@ impl eframe::App for App {
             });
         });
         self.settings_dialog(&ctx);
+        self.fun_dialog(&ctx);
         self.refresh_paper(false);
         self.snapshot_step(ui);
         if self.cfg != self.saved {

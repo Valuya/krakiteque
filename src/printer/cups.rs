@@ -9,7 +9,7 @@ use anyhow::{Context, bail};
 use super::{Paper, media};
 use crate::config::LabelConfig;
 use crate::i18n::tr;
-use crate::label::{self, LabelData};
+use crate::label::Artwork;
 use crate::pdf;
 
 fn lpstat(arg: &str) -> Option<String> {
@@ -62,9 +62,9 @@ pub fn paper(printer: &str, label: &LabelConfig) -> Paper {
     }
 }
 
-pub fn print(printer: &str, data: &LabelData, label: &LabelConfig, copies: u32) -> anyhow::Result<()> {
+pub fn print(printer: &str, art: &dyn Artwork, label: &LabelConfig, copies: u32) -> anyhow::Result<()> {
     static JOBS: AtomicU32 = AtomicU32::new(0);
-    let bitmap = label::render(data, label.width_mm, label.height_mm, label.dpi as f32 / 25.4);
+    let bitmap = art.render(label.width_mm, label.height_mm, label.dpi as f32 / 25.4);
     let document = pdf::single_page(&bitmap, label.width_mm, label.height_mm);
     let path = std::env::temp_dir()
         .join(format!("krakiteque-{}-{}.pdf", std::process::id(), JOBS.fetch_add(1, Ordering::Relaxed)));

@@ -42,6 +42,13 @@ const FRENCH: &[(&str, &str)] = &[
     ("Several products have the reference", "Plusieurs produits ont la référence"),
     ("Last labels", "Dernières étiquettes"),
     ("Print again", "Réimprimer"),
+    // Fun labels
+    ("Fun label", "Étiquette rigolote"),
+    ("Pick your drawing!", "Choisis ton dessin !"),
+    ("Your name (if you like)", "Ton prénom (si tu veux)"),
+    ("Print my label!", "Imprimer mon étiquette !"),
+    ("Printed, here it comes!", "C'est imprimé, la voilà !"),
+    ("Close", "Fermer"),
     // Settings
     ("Odoo address", "Adresse Odoo"),
     ("API key", "Clé API"),
@@ -73,7 +80,7 @@ const FRENCH: &[(&str, &str)] = &[
     ("printing failed on", "échec de l'impression sur"),
 ];
 
-fn french() -> bool {
+pub fn french() -> bool {
     static FRENCH_LOCALE: OnceLock<bool> = OnceLock::new();
     // Tests read the English texts whatever the machine's language.
     !cfg!(test)
