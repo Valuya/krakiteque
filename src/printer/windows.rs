@@ -4,18 +4,24 @@
 use std::ptr::{null, null_mut};
 
 use anyhow::bail;
-use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::Foundation::{GetLastError, POINT};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, CreateDCW, DIB_RGB_COLORS, DeleteDC, GetDeviceCaps, HDC, HORZRES,
-    LOGPIXELSX, LOGPIXELSY, SRCCOPY, SetStretchBltMode, StretchDIBits, VERTRES,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, CreateDCW, DEVMODEW, DIB_RGB_COLORS, DM_IN_BUFFER, DM_OUT_BUFFER,
+    DM_PAPERSIZE, DeleteDC, GetDeviceCaps, HDC, HORZRES, LOGPIXELSX, LOGPIXELSY, SRCCOPY, SetStretchBltMode,
+    StretchDIBits, VERTRES,
 };
 use windows_sys::Win32::Graphics::Printing::{
-    EnumPrintersW, GetDefaultPrinterW, PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL, PRINTER_INFO_4W,
+    ClosePrinter, DocumentPropertiesW, EnumPrintersW, GetDefaultPrinterW, OpenPrinterW, PRINTER_ENUM_CONNECTIONS,
+    PRINTER_ENUM_LOCAL, PRINTER_HANDLE, PRINTER_INFO_4W,
 };
-use windows_sys::Win32::Storage::Xps::{AbortDoc, DOCINFOW, EndDoc, EndPage, StartDocW, StartPage};
+use windows_sys::Win32::Storage::Xps::{
+    AbortDoc, DC_PAPERNAMES, DC_PAPERS, DC_PAPERSIZE, DOCINFOW, DeviceCapabilitiesW, EndDoc, EndPage, StartDocW,
+    StartPage,
+};
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONHAND;
 
+use super::{Paper, media};
 use crate::config::LabelConfig;
 use crate::i18n::tr;
 use crate::label::{self, Bitmap, LabelData};
@@ -69,6 +75,69 @@ pub fn default_printer() -> Option<String> {
     }
 }
 
+/// The driver's paper of the label's size: its number and its name.
+fn label_paper(printer: &str, label: &LabelConfig) -> Option<(i16, String)> {
+    let name = wide(printer);
+    let count = unsafe { DeviceCapabilitiesW(name.as_ptr(), null(), DC_PAPERS, null_mut(), null()) };
+    if count <= 0 {
+        return None;
+    }
+    let count = count as usize;
+    let mut ids = vec![0u16; count];
+    let mut sizes = vec![POINT { x: 0, y: 0 }; count];
+    // 64 characters per name, not always terminated.
+    let mut names = vec![0u16; count * 64];
+    unsafe {
+        DeviceCapabilitiesW(name.as_ptr(), null(), DC_PAPERS, ids.as_mut_ptr(), null());
+        DeviceCapabilitiesW(name.as_ptr(), null(), DC_PAPERSIZE, sizes.as_mut_ptr().cast(), null());
+        DeviceCapabilitiesW(name.as_ptr(), null(), DC_PAPERNAMES, names.as_mut_ptr(), null());
+    }
+    let wanted = (label.width_mm, label.height_mm);
+    // Sizes come in tenths of a millimetre.
+    let index = sizes.iter().position(|s| media::same_size((s.x as f32 / 10.0, s.y as f32 / 10.0), wanted))?;
+    let raw = &names[index * 64..(index + 1) * 64];
+    let end = raw.iter().position(|c| *c == 0).unwrap_or(raw.len());
+    let paper_name = String::from_utf16_lossy(&raw[..end]).trim().to_string();
+    Some((ids[index] as i16, if paper_name.is_empty() { format!("#{}", ids[index]) } else { paper_name }))
+}
+
+pub fn paper(printer: &str, label: &LabelConfig) -> Paper {
+    match label_paper(printer, label) {
+        Some((_, name)) => Paper::Label(name),
+        None => Paper::Default,
+    }
+}
+
+/// The printer's own settings with the paper set to `paper`. u64 storage: the
+/// structure must be aligned, and drivers append their own data to it.
+fn settings_with_paper(printer: &str, paper: i16) -> Option<Vec<u64>> {
+    let name = wide(printer);
+    let mut handle = PRINTER_HANDLE { Value: null_mut() };
+    if unsafe { OpenPrinterW(name.as_ptr(), &mut handle, null()) } == 0 {
+        return None;
+    }
+    let settings = (|| unsafe {
+        let size = DocumentPropertiesW(null_mut(), handle, name.as_ptr(), null_mut(), null(), 0);
+        if size <= 0 {
+            return None;
+        }
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+        let devmode = buffer.as_mut_ptr().cast::<DEVMODEW>();
+        if DocumentPropertiesW(null_mut(), handle, name.as_ptr(), devmode, null(), DM_OUT_BUFFER) < 0 {
+            return None;
+        }
+        (*devmode).dmFields |= DM_PAPERSIZE;
+        (*devmode).Anonymous1.Anonymous1.dmPaperSize = paper;
+        // Let the driver bring the rest of its settings in line.
+        if DocumentPropertiesW(null_mut(), handle, name.as_ptr(), devmode, devmode, DM_IN_BUFFER | DM_OUT_BUFFER) < 0 {
+            return None;
+        }
+        Some(buffer)
+    })();
+    unsafe { ClosePrinter(handle) };
+    settings
+}
+
 /// Closes the device context whatever happens.
 struct Device(HDC);
 
@@ -80,8 +149,10 @@ impl Drop for Device {
 
 pub fn print(printer: &str, data: &LabelData, label: &LabelConfig, copies: u32) -> anyhow::Result<()> {
     let name = wide(printer);
-    // No DEVMODE: the printer's own defaults, its paper size included.
-    let device = Device(unsafe { CreateDCW(null(), name.as_ptr(), null(), null()) });
+    // The printer's own settings, on the label's paper when its driver has it.
+    let settings = label_paper(printer, label).and_then(|(paper, _)| settings_with_paper(printer, paper));
+    let devmode = settings.as_ref().map_or(null(), |s| s.as_ptr().cast::<DEVMODEW>());
+    let device = Device(unsafe { CreateDCW(null(), name.as_ptr(), null(), devmode) });
     let hdc = device.0;
     if hdc.is_null() {
         bail!("{} \"{printer}\" (error {})", tr("cannot open printer"), unsafe { GetLastError() });
@@ -110,7 +181,7 @@ pub fn print(printer: &str, data: &LabelData, label: &LabelConfig, copies: u32) 
     let (x, y) = ((page_w - out_w) / 2, (page_h - out_h) / 2);
 
     let (pixels, header) = dib(&bitmap);
-    let title = wide("Label Station");
+    let title = wide("Krakiteque");
     let document = DOCINFOW { cbSize: size_of::<DOCINFOW>() as i32, lpszDocName: title.as_ptr(), lpszOutput: null(), lpszDatatype: null(), fwType: 0 };
     unsafe {
         if StartDocW(hdc, &document) <= 0 {

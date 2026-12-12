@@ -10,8 +10,8 @@ use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont, point};
 
 use crate::barcode;
 
-const REGULAR: &[u8] = include_bytes!("../assets/fonts/Lato-Regular.ttf");
-const BOLD: &[u8] = include_bytes!("../assets/fonts/Lato-Bold.ttf");
+pub const REGULAR: &[u8] = include_bytes!("../assets/fonts/Lato-Regular.ttf");
+pub const BOLD: &[u8] = include_bytes!("../assets/fonts/Lato-Bold.ttf");
 
 /// The design's own size, in millimetres.
 pub const DESIGN_WIDTH_MM: f32 = 57.0;
@@ -53,7 +53,7 @@ impl LabelData {
     /// A label that needs no Odoo, for print tests.
     pub fn sample() -> LabelData {
         LabelData {
-            name: "Label Station — test label / étiquette de test".into(),
+            name: "Krakiteque — test label / étiquette de test".into(),
             barcode: Some("5412345678908".into()),
             default_code: Some("TEST-001".into()),
             price: Some(Price { prefix: String::new(), whole: "12,".into(), cents: "95".into(), suffix: "\u{a0}€".into() }),
@@ -163,13 +163,15 @@ impl Painter {
             y += box_height;
         }
 
-        // Product name: `line-height: 100%`, 3em high, what does not fit is cut.
+        // Product name, `line-height: 100%`, up to 3em high. Where Odoo cuts a
+        // long name in the middle of a line, it is set a little smaller first,
+        // then ends with "…" on the last whole line.
         let name_height = (FONT * 3.0).min(bottom - FONT * 1.5 - y);
         let clip = Clip { left, top: y, right, bottom: y + name_height };
-        let lines = wrap(&regular, FONT, &data.name, right - left - 8.0);
-        for (i, line) in lines.iter().take(3).enumerate() {
-            let top = y + 1.0 + i as f32 * FONT;
-            self.text(&regular, FONT, left + 4.0, baseline_of(&regular, FONT, top, FONT), line, clip);
+        let (size, lines) = fit_name(&regular, &data.name, right - left - 8.0, name_height - 1.0);
+        for (i, line) in lines.iter().enumerate() {
+            let top = y + 1.0 + i as f32 * size;
+            self.text(&regular, size, left + 4.0, baseline_of(&regular, size, top, size), line, clip);
         }
         y += name_height;
 
@@ -288,6 +290,28 @@ fn width_of(font: &FontRef<'static>, size: f32, text: &str) -> f32 {
     width
 }
 
+/// The size and lines of a product name in a box `width` × `height`: the
+/// report's size if it fits, else down to 80 % of it, else cut with "…".
+fn fit_name(font: &FontRef<'static>, name: &str, width: f32, height: f32) -> (f32, Vec<String>) {
+    let sizes = [FONT, FONT * 0.9, FONT * 0.8];
+    for size in sizes {
+        let lines = wrap(font, size, name, width);
+        if lines.len() as f32 * size <= height {
+            return (size, lines);
+        }
+    }
+    let size = sizes[sizes.len() - 1];
+    let mut lines = wrap(font, size, name, width);
+    lines.truncate(((height / size).floor() as usize).max(1));
+    if let Some(last) = lines.last_mut() {
+        while !last.is_empty() && width_of(font, size, &format!("{last}…")) > width {
+            last.pop();
+        }
+        *last = format!("{}…", last.trim_end());
+    }
+    (size, lines)
+}
+
 /// Greedy word wrap; a word wider than the line is broken where it must.
 fn wrap(font: &FontRef<'static>, size: f32, text: &str, max_width: f32) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
@@ -376,6 +400,21 @@ mod tests {
         assert!(lines.iter().all(|l| width_of(&font, FONT, l) <= 190.0));
         let lines = wrap(&font, FONT, "Supercalifragilisticexpialidociousxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 190.0);
         assert!(lines.len() >= 2);
+    }
+
+    #[test]
+    fn long_names_shrink_then_end_with_an_ellipsis() {
+        let font = FontRef::try_from_slice(REGULAR).unwrap();
+        let (size, lines) = fit_name(&font, "Doudou lapin", 190.0, FONT * 2.0);
+        assert_eq!((size, lines.len()), (FONT, 1));
+        let name = "Chaussons enfant Camel en peau de mouton - Dgrandiose (22)";
+        let (size, lines) = fit_name(&font, name, 190.0, FONT * 2.0);
+        assert!(size < FONT);
+        assert!(lines.len() as f32 * size <= FONT * 2.0);
+        let (size, lines) = fit_name(&font, &name.repeat(3), 190.0, FONT * 2.0);
+        assert_eq!(size, FONT * 0.8);
+        assert!(lines.last().unwrap().ends_with('…'));
+        assert!(lines.iter().all(|l| width_of(&font, size, l) <= 190.0));
     }
 
     #[test]

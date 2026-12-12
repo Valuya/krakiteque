@@ -1,4 +1,4 @@
-//! Label Station: scan a product, its label comes out of the label printer.
+//! Krakiteque: scan a product, its label comes out of the label printer.
 //!
 //! Without arguments it opens the window. The options below do the same work
 //! from a terminal, for tests and scripts.
@@ -27,15 +27,15 @@ use label::LabelData;
 use station::Lookup;
 
 const USAGE: &str = "\
-label-station                      open the window
-label-station --printers           list the printers
-label-station --sample FILE.png    draw the test label into a picture
-label-station --print-sample       print the test label
-label-station --render CODE FILE.png
+krakiteque                      open the window
+krakiteque --printers           list the printers
+krakiteque --sample FILE.png    draw the test label into a picture
+krakiteque --print-sample       print the test label
+krakiteque --render CODE FILE.png
                                    draw the label of a product, without printing
-label-station --print CODE         print the label of a product
-label-station --config             show where the settings are kept
-label-station --version";
+krakiteque --print CODE         print the label of a product
+krakiteque --config             show where the settings are kept
+krakiteque --version";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -43,7 +43,7 @@ fn main() -> ExitCode {
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("label-station: {e:#}");
+            eprintln!("krakiteque: {e:#}");
             ExitCode::FAILURE
         }
     }
@@ -53,7 +53,7 @@ fn run(args: &[&str]) -> anyhow::Result<()> {
     match args {
         [] => app::run(),
         ["--version"] => {
-            println!("label-station {}", env!("CARGO_PKG_VERSION"));
+            println!("krakiteque {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         ["--config"] => {

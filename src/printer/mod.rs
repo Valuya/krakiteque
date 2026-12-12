@@ -3,6 +3,7 @@
 
 #[cfg(not(windows))]
 mod cups;
+mod media;
 #[cfg(windows)]
 mod windows;
 
@@ -28,20 +29,41 @@ pub fn default_printer() -> Option<String> {
 
 /// The printer most likely to be the label printer: a guess for the first run.
 pub fn guess(printers: &[String]) -> Option<String> {
-    let label_printer = |name: &&String| {
-        let name = name.to_lowercase();
-        ["dymo", "labelwriter", "label", "zebra", "brother ql", "ql-", "étiquette", "etiquette"]
-            .iter()
-            .any(|hint| name.contains(hint))
-    };
-    printers.iter().find(label_printer).cloned().or_else(default_printer).or_else(|| printers.first().cloned())
+    printers.iter().find(|p| is_label_printer(p)).cloned().or_else(default_printer)
+}
+
+/// What the printer's driver offers for the label.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Paper {
+    /// A paper size of the label's size, by its name in the driver: used.
+    Label(String),
+    /// No such paper, but the driver takes any size: the label's is asked.
+    Custom,
+    /// Neither: the printer's default paper, the label scaled to fit it.
+    Default,
+}
+
+/// The paper the label will be printed on, by `printer`.
+pub fn paper(printer: &str, label: &LabelConfig) -> Paper {
+    if printer.trim().is_empty() {
+        return Paper::Default;
+    }
+    system::paper(printer, label)
+}
+
+/// Whether the name looks like a label printer's.
+pub fn is_label_printer(name: &str) -> bool {
+    let name = name.to_lowercase();
+    ["dymo", "labelwriter", "label", "zebra", "brother ql", "ql-", "étiquette", "etiquette"]
+        .iter()
+        .any(|hint| name.contains(hint))
 }
 
 /// Prints `copies` labels of `data` on `printer`.
 pub fn print(printer: &str, data: &LabelData, label: &LabelConfig, copies: u32) -> anyhow::Result<()> {
     anyhow::ensure!(!printer.trim().is_empty(), "{}", tr("no printer selected"));
     // To try the application without a label printer at hand.
-    if std::env::var_os("LABEL_STATION_DRY_RUN").is_some() {
+    if std::env::var_os("KRAKITEQUE_DRY_RUN").is_some() {
         return Ok(());
     }
     system::print(printer, data, label, copies.max(1))

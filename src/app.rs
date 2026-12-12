@@ -1,40 +1,87 @@
-//! The window: a scan field that always has the keyboard, the printer and the
-//! number of labels, the last labels printed, and the settings.
+//! The window. Made for a shop counter: a scan field that always has the
+//! keyboard, the label that was just printed in plain sight, colours that say
+//! at a glance whether it worked, and the settings out of the way.
 
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{
+    self, Align, Button, Color32, CornerRadius, FontData, FontFamily, FontId, Frame, Key, Label, Layout, Margin,
+    RichText, Shadow, Stroke, TextEdit, TextStyle, Vec2,
+};
 
-use crate::config::{self, Config, OdooConfig};
-use crate::i18n::tr;
+use crate::config::{self, Config, LabelConfig, OdooConfig};
+use crate::i18n::{labels, tr};
 use crate::label::{self, LabelData};
 use crate::odoo::Client;
-use crate::printer;
+use crate::printer::{self, Paper};
 use crate::station::{self, Lookup};
 
-const GREEN: Color32 = Color32::from_rgb(0x2e, 0xa0, 0x5f);
-const RED: Color32 = Color32::from_rgb(0xd6, 0x3a, 0x3a);
+// Le petit Napo's colours (navy, teal, olive), kept calm.
+const NAVY: Color32 = Color32::from_rgb(0x00, 0x28, 0x50);
+const NAVY_SOFT: Color32 = Color32::from_rgb(0x1c, 0x44, 0x6e);
+const TEAL: Color32 = Color32::from_rgb(0x4a, 0x8a, 0x9f);
+const OLIVE: Color32 = Color32::from_rgb(0x4f, 0x7a, 0x12);
+const OLIVE_BG: Color32 = Color32::from_rgb(0xf0, 0xf6, 0xe4);
+const RED: Color32 = Color32::from_rgb(0xb3, 0x2d, 0x22);
+const RED_BG: Color32 = Color32::from_rgb(0xfc, 0xeb, 0xe8);
+const AMBER: Color32 = Color32::from_rgb(0x8f, 0x5a, 0x00);
+const AMBER_BG: Color32 = Color32::from_rgb(0xfd, 0xf2, 0xd8);
+const PAGE: Color32 = Color32::from_rgb(0xf2, 0xf4, 0xf7);
+const CARD: Color32 = Color32::WHITE;
+const LINE: Color32 = Color32::from_rgb(0xd9, 0xdf, 0xe6);
+const INK: Color32 = Color32::from_rgb(0x1b, 0x27, 0x33);
+const MUTED: Color32 = Color32::from_rgb(0x62, 0x6e, 0x7c);
+
+const BOLD: &str = "bold";
+/// Size of the settings' text fields.
+const FIELD: [f32; 2] = [320.0, 32.0];
 const HISTORY: usize = 30;
+/// Resolution of the on-screen preview, in pixels per millimetre.
+const PREVIEW_PX_PER_MM: f32 = 12.0;
 
 enum Job {
-    Scan(String),
-    Reprint(LabelData),
+    Scan { code: String, print: bool },
+    Print(LabelData),
     TestPrint,
     Check,
 }
 
 enum Event {
+    Found(LabelData),
     Printed(LabelData, u32),
+    PrintFailed(LabelData, String),
     TestPrinted(String),
-    Checked(u64),
+    Checked(Result<u64, String>),
     Problem(String),
 }
 
-enum Status {
+/// What the result card shows.
+#[derive(PartialEq)]
+enum Outcome {
     Idle,
-    Working(String),
-    Done(String),
-    Problem(String),
+    /// Found, waiting for Print (automatic printing is off).
+    Ready,
+    Printed(u32),
+    PrintFailed(String),
+    TestPrinted(String),
+    Failed(String),
+}
+
+enum Check {
+    NotRun,
+    Running,
+    Passed(u64),
+    Failed(String),
+}
+
+/// The settings dialog, while it is open.
+struct Settings {
+    odoo: OdooConfig,
+    width_mm: f32,
+    height_mm: f32,
+    check: Check,
 }
 
 struct Entry {
@@ -42,22 +89,30 @@ struct Entry {
     copies: u32,
 }
 
+/// Something clicked inside a drawing closure, done once it is over.
+enum Action {
+    OpenSettings,
+    PrintShown,
+    Reprint(usize),
+}
+
 struct App {
     cfg: Config,
     saved: Config,
-    /// Odoo settings being typed, applied by "Save and test".
-    draft: OdooConfig,
-    settings_open: bool,
     scan: String,
-    status: Status,
+    busy: Option<String>,
+    outcome: Outcome,
+    shown: Option<(LabelData, egui::TextureHandle)>,
     printers: Vec<String>,
+    paper: Paper,
+    paper_key: (String, i32, i32),
     history: Vec<Entry>,
-    preview: Option<egui::TextureHandle>,
+    settings: Option<Settings>,
     jobs: Sender<(Job, Config)>,
     events: Receiver<Event>,
-    /// Debug aid: LABEL_STATION_SNAPSHOT=file.png saves a picture of the
+    /// Debug aid: KRAKITEQUE_SNAPSHOT=file.png saves a picture of the
     /// window after a few seconds, then quits.
-    snapshot: Option<std::path::PathBuf>,
+    snapshot: Option<PathBuf>,
 }
 
 /// Runs the jobs one after the other, off the interface thread.
@@ -67,8 +122,7 @@ fn worker(jobs: Receiver<(Job, Config)>, events: Sender<Event>, ctx: egui::Conte
         if client.as_ref().is_none_or(|c| c.config() != &cfg.odoo) {
             client = Some(Client::new(cfg.odoo.clone()));
         }
-        let client = client.as_mut().expect("just set");
-        let event = handle(job, &cfg, client).unwrap_or_else(|e| Event::Problem(format!("{e:#}")));
+        let event = handle(job, &cfg, client.as_mut().expect("just set"));
         if events.send(event).is_err() {
             return;
         }
@@ -76,62 +130,539 @@ fn worker(jobs: Receiver<(Job, Config)>, events: Sender<Event>, ctx: egui::Conte
     }
 }
 
-fn handle(job: Job, cfg: &Config, client: &mut Client) -> anyhow::Result<Event> {
-    Ok(match job {
-        Job::Scan(code) => match station::scan(client, cfg, &code)? {
-            Lookup::Found(data) => Event::Printed(data, cfg.copies),
-            Lookup::NotFound => Event::Problem(format!("{} : {code}", tr("Unknown product"))),
-            Lookup::Ambiguous(names) => {
+fn handle(job: Job, cfg: &Config, client: &mut Client) -> Event {
+    match job {
+        Job::Scan { code, print } => match station::lookup(client, cfg, &code) {
+            Ok(Lookup::Found(data)) if print => print_label(data, cfg),
+            Ok(Lookup::Found(data)) => Event::Found(data),
+            Ok(Lookup::NotFound) => Event::Problem(format!("{} — {code}", tr("Unknown product"))),
+            Ok(Lookup::Ambiguous(names)) => {
                 Event::Problem(format!("{} {code} : {}", tr("Several products have the reference"), names.join(" · ")))
             }
+            Err(e) => Event::Problem(format!("{e:#}")),
         },
-        Job::Reprint(data) => {
-            printer::print(&cfg.printer, &data, &cfg.label, cfg.copies)?;
-            Event::Printed(data, cfg.copies)
-        }
-        Job::TestPrint => {
-            printer::print(&cfg.printer, &LabelData::sample(), &cfg.label, 1)?;
-            Event::TestPrinted(cfg.printer.clone())
-        }
-        Job::Check => Event::Checked(client.check()?),
-    })
+        Job::Print(data) => print_label(data, cfg),
+        Job::TestPrint => match printer::print(&cfg.printer, &LabelData::sample(), &cfg.label, 1) {
+            Ok(()) => Event::TestPrinted(cfg.printer.clone()),
+            Err(e) => Event::Problem(format!("{e:#}")),
+        },
+        Job::Check => Event::Checked(client.check().map_err(|e| format!("{e:#}"))),
+    }
+}
+
+fn print_label(data: LabelData, cfg: &Config) -> Event {
+    match printer::print(&cfg.printer, &data, &cfg.label, cfg.copies) {
+        Ok(()) => Event::Printed(data, cfg.copies),
+        Err(e) => Event::PrintFailed(data, format!("{e:#}")),
+    }
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, mut cfg: Config, problem: Option<String>) -> App {
+        style(&cc.egui_ctx);
         let printers = printer::list();
-        if cfg.printer.is_empty() || !printers.contains(&cfg.printer) {
+        if cfg.printer.is_empty() {
             cfg.printer = printer::guess(&printers).unwrap_or_default();
         }
         let (jobs, job_queue) = channel();
         let (event_queue, events) = channel();
         let ctx = cc.egui_ctx.clone();
         std::thread::spawn(move || worker(job_queue, event_queue, ctx));
-        let status = match problem {
-            Some(p) => Status::Problem(p),
-            None if cfg.odoo.is_complete() => Status::Idle,
-            None => Status::Problem(tr("Enter the Odoo address and the API key in the settings.").into()),
-        };
         let mut app = App {
-            settings_open: !cfg.odoo.is_complete(),
-            draft: cfg.odoo.clone(),
+            settings: (!cfg.odoo.is_complete()).then(|| Settings::of(&cfg)),
             saved: cfg.clone(),
             cfg,
             scan: String::new(),
-            status,
+            busy: None,
+            outcome: problem.map_or(Outcome::Idle, Outcome::Failed),
+            shown: None,
             printers,
+            paper: Paper::Default,
+            paper_key: (String::new(), -1, -1),
             history: Vec::new(),
-            preview: None,
             jobs,
             events,
-            snapshot: std::env::var_os("LABEL_STATION_SNAPSHOT").map(Into::into),
+            snapshot: std::env::var_os("KRAKITEQUE_SNAPSHOT").map(Into::into),
         };
+        app.refresh_paper(false);
         // Debug aid: a code to scan as soon as the window opens.
-        if let Ok(code) = std::env::var("LABEL_STATION_SCAN") {
+        if let Ok(code) = std::env::var("KRAKITEQUE_SCAN") {
             app.scan = code;
             app.submit_scan();
         }
         app
+    }
+
+    fn send(&mut self, job: Job, cfg: Config, busy: Option<String>) {
+        if busy.is_some() {
+            self.busy = busy;
+        }
+        let _ = self.jobs.send((job, cfg));
+    }
+
+    /// Asks the driver again for its paper, when the printer or size changed.
+    fn refresh_paper(&mut self, force: bool) {
+        let key = (self.cfg.printer.clone(), (self.cfg.label.width_mm * 10.0) as i32, (self.cfg.label.height_mm * 10.0) as i32);
+        if force || key != self.paper_key {
+            self.paper = printer::paper(&self.cfg.printer, &self.cfg.label);
+            self.paper_key = key;
+        }
+    }
+
+    fn submit_scan(&mut self) {
+        let code = std::mem::take(&mut self.scan).trim().to_string();
+        if code.is_empty() {
+            // Enter on an empty field prints the label on show.
+            if matches!(self.outcome, Outcome::Ready | Outcome::PrintFailed(_)) {
+                self.print_shown();
+            }
+            return;
+        }
+        if !self.cfg.odoo.is_complete() {
+            self.open_settings();
+            return;
+        }
+        let busy = format!("{} {code}…", tr("Looking up"));
+        self.send(Job::Scan { code, print: self.cfg.auto_print }, self.cfg.clone(), Some(busy));
+    }
+
+    fn print_shown(&mut self) {
+        if let Some((data, _)) = &self.shown {
+            let data = data.clone();
+            self.send(Job::Print(data), self.cfg.clone(), Some(tr("Printing…").into()));
+        }
+    }
+
+    fn open_settings(&mut self) {
+        if self.settings.is_none() {
+            self.settings = Some(Settings::of(&self.cfg));
+        }
+    }
+
+    fn receive(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                Event::Checked(result) => {
+                    if let Some(settings) = &mut self.settings {
+                        settings.check = match result {
+                            Ok(count) => Check::Passed(count),
+                            Err(e) => Check::Failed(e),
+                        };
+                    }
+                }
+                other => {
+                    self.busy = None;
+                    self.apply(ctx, other);
+                }
+            }
+        }
+    }
+
+    fn apply(&mut self, ctx: &egui::Context, event: Event) {
+        match event {
+            Event::Found(data) => {
+                self.show(ctx, data);
+                self.outcome = Outcome::Ready;
+            }
+            Event::Printed(data, copies) => {
+                self.history.insert(0, Entry { data: data.clone(), copies });
+                self.history.truncate(HISTORY);
+                self.show(ctx, data);
+                self.outcome = Outcome::Printed(copies);
+            }
+            Event::PrintFailed(data, message) => {
+                printer::alert();
+                self.show(ctx, data);
+                self.outcome = Outcome::PrintFailed(message);
+            }
+            Event::TestPrinted(printer) => {
+                self.show(ctx, LabelData::sample());
+                self.outcome = Outcome::TestPrinted(printer);
+            }
+            Event::Problem(message) => {
+                printer::alert();
+                self.shown = None;
+                self.outcome = Outcome::Failed(message);
+            }
+            Event::Checked(_) => {}
+        }
+    }
+
+    /// Shows the label as it is sent to the printer.
+    fn show(&mut self, ctx: &egui::Context, data: LabelData) {
+        let bitmap = label::render(&data, self.cfg.label.width_mm, self.cfg.label.height_mm, PREVIEW_PX_PER_MM);
+        let image = egui::ColorImage::from_gray([bitmap.width as usize, bitmap.height as usize], &bitmap.pixels);
+        let texture = ctx.load_texture("label", image, egui::TextureOptions::LINEAR);
+        self.shown = Some((data, texture));
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui) {
+        let mut open = false;
+        egui::Panel::top("header")
+            .frame(Frame::new().fill(NAVY).inner_margin(Margin::symmetric(18, 12)))
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(bold("Krakiteque", 22.0).color(Color32::WHITE));
+                    ui.label(RichText::new(tr("Product labels")).size(15.0).color(Color32::from_rgb(0xb8, 0xcb, 0xdc)));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let text = RichText::new(format!("⚙  {}", tr("Settings"))).color(Color32::WHITE);
+                        open = ui.add(Button::new(text).fill(NAVY_SOFT).stroke(Stroke::NONE)).clicked();
+                    });
+                });
+            });
+        if open {
+            self.open_settings();
+        }
+    }
+
+    /// Scanners type like a keyboard: when the window is not in front, scans
+    /// go to another window. Say so where it cannot be missed.
+    fn focus_warning(&self, ui: &mut egui::Ui) {
+        if ui.input(|i| i.viewport().focused) != Some(false) {
+            return;
+        }
+        Frame::new()
+            .fill(AMBER_BG)
+            .stroke(Stroke::new(1.0, AMBER))
+            .corner_radius(8)
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let text = format!("⚠  {}", tr("This window does not have the keyboard: click in it before scanning."));
+                ui.label(bold(&text, 15.0).color(AMBER));
+            });
+        ui.add_space(12.0);
+    }
+
+    fn scan_card(&mut self, ui: &mut egui::Ui) {
+        card(CARD, LINE).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(bold(tr("Scan a product"), 18.0).color(NAVY));
+                if let Some(text) = &self.busy {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(text).color(MUTED));
+                        ui.add(egui::Spinner::new().size(16.0).color(TEAL));
+                    });
+                }
+            });
+            ui.add_space(4.0);
+            let edit = ui.add(
+                TextEdit::singleline(&mut self.scan)
+                    .hint_text(tr("Barcode or reference, then Enter"))
+                    .font(FontId::proportional(26.0))
+                    .margin(Margin::symmetric(12, 10))
+                    .desired_width(f32::INFINITY),
+            );
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                self.submit_scan();
+            }
+            // Keep the field ready for the scanner whatever was clicked last.
+            if self.settings.is_none() {
+                edit.request_focus();
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| self.printer_choice(ui));
+            ui.horizontal(|ui| {
+                self.copies(ui);
+                ui.add_space(24.0);
+                ui.checkbox(&mut self.cfg.auto_print, tr("Print automatically")).on_hover_text(tr(
+                    "Print as soon as a product is scanned. Off: the label is shown first, print it with Enter.",
+                ));
+            });
+            self.paper_line(ui);
+        });
+    }
+
+    fn printer_choice(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new(tr("Printer")).color(MUTED));
+        let selected = if self.cfg.printer.is_empty() { "—".to_string() } else { display(&self.cfg.printer) };
+        // The list takes the width the refresh button leaves.
+        let width = (ui.available_width() - 56.0).max(160.0);
+        egui::ComboBox::from_id_salt("printer").selected_text(selected).width(width).show_ui(ui, |ui| {
+            for name in &self.printers {
+                let text = if printer::is_label_printer(name) {
+                    format!("{}  ·  {}", display(name), tr("label printer"))
+                } else {
+                    display(name)
+                };
+                ui.selectable_value(&mut self.cfg.printer, name.clone(), text);
+            }
+        });
+        if ui.button("⟳").on_hover_text(tr("Refresh the list of printers")).clicked() {
+            self.printers = printer::list();
+            self.refresh_paper(true);
+        }
+    }
+
+    fn copies(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new(tr("Labels per scan")).color(MUTED));
+        if ui.add(Button::new(bold("−", 18.0)).min_size(Vec2::splat(32.0))).clicked() {
+            self.cfg.copies = self.cfg.copies.saturating_sub(1).max(1);
+        }
+        ui.add_sized([34.0, 32.0], Label::new(bold(&self.cfg.copies.to_string(), 20.0).color(INK)));
+        if ui.add(Button::new(bold("+", 18.0)).min_size(Vec2::splat(32.0))).clicked() {
+            self.cfg.copies = (self.cfg.copies + 1).min(99);
+        }
+    }
+
+    /// What paper the label goes on: the first thing to check when a label
+    /// comes out wrong.
+    fn paper_line(&self, ui: &mut egui::Ui) {
+        let size = format!("{} × {} mm", mm(self.cfg.label.width_mm), mm(self.cfg.label.height_mm));
+        let (text, colour) = if self.cfg.printer.is_empty() {
+            (format!("⚠  {}", tr("No printer selected.")), AMBER)
+        } else if !self.printers.contains(&self.cfg.printer) {
+            let missing = tr("Printer not found: is it plugged in and switched on?");
+            (format!("⚠  {} — {missing}", display(&self.cfg.printer)), AMBER)
+        } else {
+            match &self.paper {
+                Paper::Label(name) => (format!("✔  {} {name} ({size})", tr("Paper from the driver:")), OLIVE),
+                Paper::Custom => (format!("✔  {} ({size})", tr("Custom paper size")), OLIVE),
+                Paper::Default => {
+                    let scaled = tr("The driver has no paper of this size: the label is scaled to the printer's default paper.");
+                    (format!("⚠  {scaled}"), AMBER)
+                }
+            }
+        };
+        ui.add_space(2.0);
+        ui.label(RichText::new(text).color(colour).size(13.5));
+        let dymo_without_paper = self.paper == Paper::Default && self.cfg.printer.to_lowercase().contains("dymo");
+        if cfg!(not(windows)) && dymo_without_paper {
+            let hint = format!("{} sudo apt install printer-driver-dymo", tr("For a Dymo, install its driver:"));
+            ui.label(RichText::new(hint).color(MUTED).size(13.0));
+        }
+    }
+
+    fn result_card(&mut self, ui: &mut egui::Ui) {
+        let mut action = None;
+        let (fill, stroke) = match self.outcome {
+            Outcome::Printed(_) | Outcome::TestPrinted(_) => (OLIVE_BG, OLIVE),
+            Outcome::Ready => (CARD, NAVY),
+            Outcome::PrintFailed(_) | Outcome::Failed(_) => (RED_BG, RED),
+            Outcome::Idle => (CARD, LINE),
+        };
+        card(fill, stroke).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            match &self.outcome {
+                Outcome::Idle => {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(bold(tr("Ready to scan"), 20.0).color(NAVY));
+                        let how = if self.cfg.auto_print {
+                            tr("Scan a barcode: the label prints at once.")
+                        } else {
+                            tr("Scan a barcode: the label shows here, Enter prints it.")
+                        };
+                        ui.label(RichText::new(how).color(MUTED));
+                        if !self.cfg.odoo.is_complete() {
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(tr("Odoo is not set up yet.")).color(AMBER));
+                            if primary(ui, tr("Open the settings")).clicked() {
+                                action = Some(Action::OpenSettings);
+                            }
+                        }
+                        ui.add_space(6.0);
+                    });
+                }
+                Outcome::Failed(message) => {
+                    ui.label(bold(&format!("✖  {message}"), 18.0).color(RED));
+                }
+                Outcome::Printed(copies) => {
+                    ui.label(bold(&format!("✔  {} — {}", tr("Printed"), labels(*copies)), 18.0).color(OLIVE));
+                }
+                Outcome::TestPrinted(printer) => {
+                    let text = format!("✔  {} {}", tr("Test label printed on"), display(printer));
+                    ui.label(bold(&text, 18.0).color(OLIVE));
+                }
+                Outcome::Ready => {
+                    ui.horizontal(|ui| {
+                        ui.label(bold(tr("Ready to print"), 18.0).color(NAVY));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(tr("or press Enter")).color(MUTED));
+                            if primary(ui, &format!("{} {}", tr("Print"), labels(self.cfg.copies))).clicked() {
+                                action = Some(Action::PrintShown);
+                            }
+                        });
+                    });
+                }
+                Outcome::PrintFailed(message) => {
+                    ui.horizontal(|ui| {
+                        ui.label(bold(&format!("✖  {}", tr("Printing failed")), 18.0).color(RED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if primary(ui, tr("Try again")).clicked() {
+                                action = Some(Action::PrintShown);
+                            }
+                        });
+                    });
+                    ui.label(RichText::new(message).color(RED));
+                }
+            }
+            if let Some((data, texture)) = &self.shown {
+                ui.add_space(10.0);
+                ui.vertical_centered(|ui| {
+                    let width = ui.available_width().min(400.0);
+                    let size = texture.size_vec2() * (width / texture.size_vec2().x);
+                    Frame::new()
+                        .fill(Color32::WHITE)
+                        .stroke(Stroke::new(1.0, LINE))
+                        .corner_radius(6)
+                        .shadow(Shadow { offset: [0, 3], blur: 12, spread: 0, color: Color32::from_black_alpha(28) })
+                        .show(ui, |ui| {
+                            ui.add(egui::Image::from_texture(texture).fit_to_exact_size(size).corner_radius(6));
+                        });
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(describe(data)).color(INK));
+                });
+            }
+        });
+        self.act(action);
+    }
+
+    fn history(&mut self, ui: &mut egui::Ui) {
+        if self.history.is_empty() {
+            return;
+        }
+        let mut action = None;
+        card(CARD, LINE).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(bold(tr("Last labels"), 16.0).color(NAVY));
+            ui.add_space(2.0);
+            for (i, entry) in self.history.iter().enumerate() {
+                if i > 0 {
+                    ui.add(egui::Separator::default().spacing(4.0));
+                }
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button(tr("Print again")).clicked() {
+                            action = Some(Action::Reprint(i));
+                        }
+                        if let Some(price) = &entry.data.price {
+                            ui.label(bold(&price.text(), 15.0).color(INK));
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.label(bold(&format!("{} ×", entry.copies), 15.0).color(TEAL));
+                            ui.add(Label::new(RichText::new(&entry.data.name).color(INK)).truncate());
+                        });
+                    });
+                });
+            }
+        });
+        self.act(action);
+    }
+
+    fn act(&mut self, action: Option<Action>) {
+        match action {
+            Some(Action::OpenSettings) => self.open_settings(),
+            Some(Action::PrintShown) => self.print_shown(),
+            Some(Action::Reprint(i)) => {
+                let data = self.history[i].data.clone();
+                self.send(Job::Print(data), self.cfg.clone(), Some(tr("Printing…").into()));
+            }
+            None => {}
+        }
+    }
+
+    fn settings_dialog(&mut self, ctx: &egui::Context) {
+        let Some(settings) = &mut self.settings else { return };
+        let (mut save, mut cancel, mut check, mut test) = (false, false, false, false);
+        let printer = self.cfg.printer.clone();
+        egui::Modal::new(egui::Id::new("settings")).frame(card(CARD, LINE).inner_margin(Margin::same(22))).show(ctx, |ui| {
+            ui.set_width(500.0);
+            ui.label(bold(tr("Settings"), 22.0).color(NAVY));
+            ui.add_space(10.0);
+
+            section(ui, "Odoo");
+            egui::Grid::new("odoo").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
+                ui.label(tr("Odoo address"));
+                ui.add_sized(FIELD, TextEdit::singleline(&mut settings.odoo.url).hint_text("https://www.example.com"));
+                ui.end_row();
+                ui.label(tr("API key"));
+                ui.add_sized(FIELD, TextEdit::singleline(&mut settings.odoo.api_key).password(true))
+                    .on_hover_text(tr("In Odoo: My profile → Account security → New API key"));
+                ui.end_row();
+                ui.label(tr("Language of the names"));
+                language_choice(ui, &mut settings.odoo.lang);
+                ui.end_row();
+                ui.label(tr("Database (optional)"));
+                ui.add_sized(FIELD, TextEdit::singleline(&mut settings.odoo.database));
+                ui.end_row();
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                check = ui.add_enabled(settings.odoo.is_complete(), Button::new(tr("Test the connection"))).clicked();
+                match &settings.check {
+                    Check::NotRun => {}
+                    Check::Running => {
+                        ui.add(egui::Spinner::new().color(TEAL));
+                        ui.label(RichText::new(tr("Testing…")).color(MUTED));
+                    }
+                    Check::Passed(count) => {
+                        let text = format!("✔  {} — {count} {}", tr("Connected"), tr("products visible"));
+                        ui.label(RichText::new(text).color(OLIVE));
+                    }
+                    Check::Failed(message) => {
+                        ui.add(Label::new(RichText::new(format!("✖  {message}")).color(RED)).wrap());
+                    }
+                }
+            });
+
+            ui.add_space(16.0);
+            section(ui, tr("Label"));
+            ui.horizontal(|ui| {
+                ui.label(tr("Width"));
+                ui.add(egui::DragValue::new(&mut settings.width_mm).range(15.0..=150.0).speed(1.0).fixed_decimals(0).suffix(" mm"));
+                ui.add_space(8.0);
+                ui.label(tr("Height"));
+                ui.add(egui::DragValue::new(&mut settings.height_mm).range(10.0..=150.0).speed(1.0).fixed_decimals(0).suffix(" mm"));
+                ui.add_space(8.0);
+                if ui.button("57 × 32").on_hover_text("Dymo 11354").clicked() {
+                    let standard = LabelConfig::default();
+                    (settings.width_mm, settings.height_mm) = (standard.width_mm, standard.height_mm);
+                }
+            });
+
+            ui.add_space(16.0);
+            section(ui, tr("Printer"));
+            ui.horizontal(|ui| {
+                let name = if printer.is_empty() { "—".to_string() } else { display(&printer) };
+                ui.label(RichText::new(name).color(INK));
+                test = ui.add_enabled(!printer.is_empty(), Button::new(tr("Print a test label"))).clicked();
+            });
+
+            ui.add_space(16.0);
+            let file = format!("{} {}", tr("Settings file:"), config::path().display());
+            ui.label(RichText::new(file).size(12.0).color(MUTED));
+            ui.add_space(12.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                save = primary(ui, tr("Save")).clicked();
+                cancel = ui.button(tr("Cancel")).clicked() || ui.input(|i| i.key_pressed(Key::Escape));
+            });
+        });
+
+        // What the dialog holds, as a configuration to try or to keep.
+        let mut tried = self.cfg.clone();
+        tried.odoo = settings.odoo.clone();
+        tried.label.width_mm = settings.width_mm;
+        tried.label.height_mm = settings.height_mm;
+        if check {
+            settings.check = Check::Running;
+        }
+        if check {
+            self.send(Job::Check, tried.clone(), None);
+        }
+        if test {
+            self.send(Job::TestPrint, tried.clone(), Some(tr("Printing a test label…").into()));
+        }
+        if save {
+            self.cfg = tried;
+            self.settings = None;
+            self.refresh_paper(false);
+        } else if cancel {
+            self.settings = None;
+        }
     }
 
     fn snapshot_step(&mut self, ui: &egui::Ui) {
@@ -152,213 +683,145 @@ impl App {
                 Ok(())
             });
             if let Err(e) = saved {
-                eprintln!("label-station: snapshot: {e:#}");
+                eprintln!("krakiteque: snapshot: {e:#}");
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if ui.input(|i| i.time) >= 4.0 && !matches!(self.status, Status::Working(_)) {
+        } else if ui.input(|i| i.time) >= 4.0 && self.busy.is_none() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
     }
+}
 
-    fn send(&mut self, job: Job, working: String) {
-        self.status = Status::Working(working);
-        let _ = self.jobs.send((job, self.cfg.clone()));
-    }
-
-    fn submit_scan(&mut self) {
-        let code = std::mem::take(&mut self.scan).trim().to_string();
-        if code.is_empty() {
-            return;
-        }
-        if !self.cfg.odoo.is_complete() {
-            self.settings_open = true;
-            self.status = Status::Problem(tr("Enter the Odoo address and the API key in the settings.").into());
-            return;
-        }
-        self.send(Job::Scan(code.clone()), format!("{} {code}…", tr("Looking up")));
-    }
-
-    fn receive(&mut self, ctx: &egui::Context) {
-        while let Ok(event) = self.events.try_recv() {
-            match event {
-                Event::Printed(data, copies) => {
-                    self.status = Status::Done(format!("{} : {}", tr("Printed"), describe(&data, copies)));
-                    self.show(ctx, &data);
-                    self.history.insert(0, Entry { data, copies });
-                    self.history.truncate(HISTORY);
-                }
-                Event::TestPrinted(printer) => {
-                    self.status = Status::Done(format!("{} {printer}", tr("Test label printed on")));
-                    self.show(ctx, &LabelData::sample());
-                }
-                Event::Checked(count) => {
-                    self.status = Status::Done(format!("{} — {count} {}", tr("Connected to Odoo"), tr("products")));
-                }
-                Event::Problem(message) => {
-                    printer::alert();
-                    self.status = Status::Problem(message);
-                }
-            }
-        }
-    }
-
-    /// Shows the label as it was sent to the printer.
-    fn show(&mut self, ctx: &egui::Context, data: &LabelData) {
-        let bitmap = label::render(data, self.cfg.label.width_mm, self.cfg.label.height_mm, 8.0);
-        let image = egui::ColorImage::from_gray([bitmap.width as usize, bitmap.height as usize], &bitmap.pixels);
-        self.preview = Some(ctx.load_texture("label", image, egui::TextureOptions::LINEAR));
-    }
-
-    fn scan_field(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new(tr("Scan a product")).size(22.0).strong());
-        let edit = ui.add(
-            egui::TextEdit::singleline(&mut self.scan)
-                .hint_text(tr("Barcode or reference, then Enter"))
-                .font(egui::FontId::proportional(24.0))
-                .desired_width(f32::INFINITY),
-        );
-        let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if entered {
-            self.submit_scan();
-        }
-        // The scanner types like a keyboard: keep the field ready for it
-        // whenever nothing else is being typed in.
-        if entered || ui.memory(|m| m.focused().is_none()) {
-            edit.request_focus();
-        }
-    }
-
-    fn status_line(&self, ui: &mut egui::Ui) {
-        let (text, colour) = match &self.status {
-            Status::Idle => (tr("Waiting for a scan…").to_string(), ui.visuals().weak_text_color()),
-            Status::Working(text) => (text.clone(), ui.visuals().text_color()),
-            Status::Done(text) => (format!("✔ {text}"), GREEN),
-            Status::Problem(text) => (format!("✖ {text}"), RED),
-        };
-        ui.label(RichText::new(text).size(18.0).color(colour));
-    }
-
-    fn print_options(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(tr("Printer"));
-            let shown = if self.cfg.printer.is_empty() { "—" } else { self.cfg.printer.as_str() };
-            egui::ComboBox::from_id_salt("printer").selected_text(shown.to_string()).width(260.0).show_ui(ui, |ui| {
-                for name in &self.printers {
-                    ui.selectable_value(&mut self.cfg.printer, name.clone(), name.as_str());
-                }
-            });
-            if ui.button("⟳").on_hover_text(tr("Refresh the list of printers")).clicked() {
-                self.printers = printer::list();
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label(tr("Labels per scan"));
-            if ui.button("−").clicked() {
-                self.cfg.copies = self.cfg.copies.saturating_sub(1);
-            }
-            ui.add(egui::DragValue::new(&mut self.cfg.copies).range(1..=99));
-            if ui.button("+").clicked() {
-                self.cfg.copies += 1;
-            }
-            self.cfg.copies = self.cfg.copies.clamp(1, 99);
-        });
-    }
-
-    fn settings(&mut self, ui: &mut egui::Ui) {
-        let mut save = false;
-        let mut test_print = false;
-        egui::CollapsingHeader::new(tr("Settings")).open(self.settings_open.then_some(true)).show(ui, |ui| {
-            egui::Grid::new("odoo").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                ui.label(tr("Odoo address"));
-                ui.add(egui::TextEdit::singleline(&mut self.draft.url).hint_text("https://www.example.com").desired_width(320.0));
-                ui.end_row();
-                ui.label(tr("Database (optional)"));
-                ui.add(egui::TextEdit::singleline(&mut self.draft.database).desired_width(320.0));
-                ui.end_row();
-                ui.label(tr("API key"));
-                ui.add(egui::TextEdit::singleline(&mut self.draft.api_key).password(true).desired_width(320.0));
-                ui.end_row();
-                ui.label(tr("Language of the names (optional)"));
-                ui.add(egui::TextEdit::singleline(&mut self.draft.lang).hint_text("fr_BE").desired_width(320.0));
-                ui.end_row();
-            });
-            ui.horizontal(|ui| {
-                save = ui.button(tr("Save and test")).clicked();
-                test_print = ui.button(tr("Print a test label")).clicked();
-            });
-            ui.weak(format!("{} {}", tr("Settings file:"), config::path().display()));
-        });
-        // Forced open only until the first interaction.
-        self.settings_open = false;
-        if save {
-            self.cfg.odoo = self.draft.clone();
-            self.send(Job::Check, tr("Testing the connection…").into());
-        }
-        if test_print {
-            self.send(Job::TestPrint, tr("Printing a test label…").into());
-        }
-    }
-
-    fn history(&mut self, ui: &mut egui::Ui) {
-        if self.history.is_empty() {
-            return;
-        }
-        ui.label(RichText::new(tr("Last labels")).strong());
-        let mut again = None;
-        egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
-            for (i, entry) in self.history.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    if ui.small_button("⎙").on_hover_text(tr("Print again")).clicked() {
-                        again = Some(i);
-                    }
-                    ui.label(describe(&entry.data, entry.copies));
-                });
-            }
-        });
-        if let Some(i) = again {
-            let data = self.history[i].data.clone();
-            self.send(Job::Reprint(data), format!("{}…", tr("Print again")));
-        }
+impl Settings {
+    fn of(cfg: &Config) -> Settings {
+        Settings { odoo: cfg.odoo.clone(), width_mm: cfg.label.width_mm, height_mm: cfg.label.height_mm, check: Check::NotRun }
     }
 }
 
-fn describe(data: &LabelData, copies: u32) -> String {
-    let price = data.price.as_ref().map(|p| format!(" — {}", p.text())).unwrap_or_default();
-    format!("{copies} × {}{price}", data.name)
+fn language_choice(ui: &mut egui::Ui, lang: &mut String) {
+    let mut choices = vec![
+        (String::new(), tr("Language of the Odoo user").to_string()),
+        ("fr_BE".to_string(), "Français (fr_BE)".to_string()),
+        ("nl_BE".to_string(), "Nederlands (nl_BE)".to_string()),
+        ("en_US".to_string(), "English (en_US)".to_string()),
+    ];
+    if !choices.iter().any(|(code, _)| code == lang.as_str()) {
+        choices.push((lang.clone(), lang.clone()));
+    }
+    let selected = choices.iter().find(|(code, _)| code == lang.as_str()).map(|(_, name)| name.clone()).unwrap_or_default();
+    egui::ComboBox::from_id_salt("lang").selected_text(selected).width(FIELD[0]).show_ui(ui, |ui| {
+        for (code, name) in choices {
+            ui.selectable_value(lang, code, name);
+        }
+    });
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.receive(&ctx);
-        self.snapshot_step(ui);
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.scan_field(ui);
-            ui.add_space(6.0);
-            self.status_line(ui);
-            if let Some(texture) = &self.preview {
-                ui.add_space(6.0);
-                let size = texture.size_vec2() * (300.0 / texture.size_vec2().x);
-                egui::Frame::new().stroke(egui::Stroke::new(1.0, Color32::GRAY)).show(ui, |ui| {
-                    ui.add(egui::Image::from_texture(texture).fit_to_exact_size(size));
-                });
-            }
-            ui.add_space(10.0);
-            ui.separator();
-            self.print_options(ui);
-            ui.add_space(4.0);
-            self.settings(ui);
-            ui.add_space(6.0);
-            ui.separator();
-            self.history(ui);
+        self.header(ui);
+        egui::CentralPanel::default().frame(Frame::new().fill(PAGE).inner_margin(Margin::same(16))).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                self.focus_warning(ui);
+                self.scan_card(ui);
+                ui.add_space(12.0);
+                self.result_card(ui);
+                ui.add_space(12.0);
+                self.history(ui);
+            });
         });
+        self.settings_dialog(&ctx);
+        self.refresh_paper(false);
+        self.snapshot_step(ui);
         if self.cfg != self.saved {
-            match self.cfg.save() {
-                Ok(()) => self.saved = self.cfg.clone(),
-                Err(e) => self.status = Status::Problem(format!("{e:#}")),
+            let saved = self.cfg.save();
+            self.saved = self.cfg.clone();
+            if let Err(e) = saved {
+                self.outcome = Outcome::Failed(format!("{e:#}"));
             }
         }
+    }
+}
+
+/// Lato for the interface too, a bold family for titles, a light theme.
+fn style(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("lato".into(), Arc::new(FontData::from_static(label::REGULAR)));
+    fonts.font_data.insert("lato-bold".into(), Arc::new(FontData::from_static(label::BOLD)));
+    let fallbacks = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "lato".into());
+    let bold_family = std::iter::once("lato-bold".to_string()).chain(fallbacks).collect();
+    fonts.families.insert(FontFamily::Name(BOLD.into()), bold_family);
+    ctx.set_fonts(fonts);
+    ctx.set_theme(egui::Theme::Light);
+    ctx.all_styles_mut(|style| {
+        style.text_styles.insert(TextStyle::Body, FontId::proportional(15.0));
+        style.text_styles.insert(TextStyle::Button, FontId::proportional(15.0));
+        style.text_styles.insert(TextStyle::Small, FontId::proportional(12.5));
+        style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+        style.spacing.button_padding = Vec2::new(12.0, 6.0);
+        style.spacing.interact_size.y = 30.0;
+        let visuals = &mut style.visuals;
+        visuals.panel_fill = PAGE;
+        visuals.window_fill = CARD;
+        visuals.extreme_bg_color = Color32::WHITE;
+        visuals.selection.bg_fill = Color32::from_rgb(0xcf, 0xe3, 0xea);
+        visuals.selection.stroke = Stroke::new(1.5, NAVY);
+        visuals.hyperlink_color = NAVY;
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(0xe8, 0xec, 0xf1);
+        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(0xe8, 0xec, 0xf1);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE);
+        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(0xdb, 0xe4, 0xec);
+        for widget in [
+            &mut visuals.widgets.noninteractive,
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.hovered,
+            &mut visuals.widgets.active,
+            &mut visuals.widgets.open,
+        ] {
+            // Small enough for a check box to stay a box.
+            widget.corner_radius = CornerRadius::same(4);
+        }
+    });
+}
+
+fn card(fill: Color32, stroke: Color32) -> Frame {
+    Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(if stroke == LINE { 1.0 } else { 1.5 }, stroke))
+        .corner_radius(10)
+        .inner_margin(Margin::same(16))
+        .shadow(Shadow { offset: [0, 1], blur: 6, spread: 0, color: Color32::from_black_alpha(14) })
+}
+
+fn bold(text: &str, size: f32) -> RichText {
+    RichText::new(text).family(FontFamily::Name(BOLD.into())).size(size)
+}
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.label(bold(title, 15.0).color(TEAL));
+    ui.add_space(2.0);
+}
+
+fn primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(Button::new(bold(text, 15.0).color(Color32::WHITE)).fill(NAVY).min_size(Vec2::new(0.0, 36.0)))
+}
+
+/// CUPS names have underscores for spaces.
+fn display(printer: &str) -> String {
+    printer.replace('_', " ")
+}
+
+fn mm(value: f32) -> String {
+    if value.fract() == 0.0 { format!("{value:.0}") } else { format!("{value:.1}") }
+}
+
+fn describe(data: &LabelData) -> String {
+    match &data.price {
+        Some(price) => format!("{} — {}", data.name, price.text()),
+        None => data.name.clone(),
     }
 }
 
@@ -369,12 +832,12 @@ pub fn run() -> anyhow::Result<()> {
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(tr("Product labels"))
-            .with_app_id("label-station")
-            .with_inner_size([560.0, 680.0])
-            .with_min_inner_size([420.0, 360.0]),
+            .with_title("Krakiteque")
+            .with_app_id("krakiteque")
+            .with_inner_size([660.0, 800.0])
+            .with_min_inner_size([480.0, 420.0]),
         ..Default::default()
     };
-    eframe::run_native("label-station", options, Box::new(move |cc| Ok(Box::new(App::new(cc, cfg, problem)))))
+    eframe::run_native("krakiteque", options, Box::new(move |cc| Ok(Box::new(App::new(cc, cfg, problem)))))
         .map_err(|e| anyhow::anyhow!("{e}"))
 }

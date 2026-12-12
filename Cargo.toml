@@ -1,9 +1,9 @@
 [package]
-name = "label-station"
-version = "0.1.0"
+name = "krakiteque"
+version = "0.2.0"
 edition = "2024"
 description = "Scan a product barcode, print its label straight to the label printer (Odoo products)"
-repository = "https://github.com/Valuya/label-station"
+repository = "https://github.com/Valuya/krakiteque"
 publish = false
 
 [dependencies]

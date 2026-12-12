@@ -6,44 +6,49 @@ on:
     tags: ["v*"]
   pull_request:
 
+# No workflow artifacts: the organisation's artifact storage is limited. A tag
+# uploads the binaries straight into its GitHub release instead.
 jobs:
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create the release
+        run: |
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   build:
+    needs: release
+    # Runs on branches and pull requests too, where `release` is skipped.
+    if: ${{ !cancelled() && !failure() }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            binary: target/release/label-station
-            asset: label-station-linux-x86_64
+            binary: target/release/krakiteque
+            asset: krakiteque-linux-x86_64
           - os: windows-latest
-            binary: target/release/label-station.exe
-            asset: label-station-windows-x86_64.exe
+            binary: target/release/krakiteque.exe
+            asset: krakiteque-windows-x86_64.exe
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
       - run: cargo build --release --locked
-      - name: Name the binary after its platform
+      - name: Upload to the release
+        if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
-        run: cp "${{ matrix.binary }}" "${{ matrix.asset }}"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.asset }}
-          path: ${{ matrix.asset }}
-          if-no-files-found: error
-
-  # A tag vX.Y.Z publishes the two binaries; the installers fetch the latest.
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" label-station-* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        run: |
+          cp "${{ matrix.binary }}" "${{ matrix.asset }}"
+          gh release upload "$GITHUB_REF_NAME" "${{ matrix.asset }}" --repo "$GITHUB_REPOSITORY" --clobber
         env:
           GH_TOKEN: ${{ github.token }}

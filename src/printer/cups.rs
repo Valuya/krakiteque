@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{Context, bail};
 
+use super::{Paper, media};
 use crate::config::LabelConfig;
 use crate::i18n::tr;
 use crate::label::{self, LabelData};
@@ -27,18 +28,60 @@ pub fn default_printer() -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
+/// Page sizes of the printer's driver, and whether it takes custom sizes.
+fn page_sizes(printer: &str) -> (Vec<String>, bool) {
+    let Ok(output) = Command::new("lpoptions").args(["-p", printer, "-l"]).env("LC_ALL", "C").stderr(Stdio::null()).output()
+    else {
+        return (Vec::new(), false);
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    // "PageSize/Media Size: w81h252 *w162h90 Custom.WIDTHxHEIGHT"
+    let Some(line) = text.lines().find(|l| l.starts_with("PageSize/") || l.starts_with("PageSize:")) else {
+        return (Vec::new(), false);
+    };
+    let values = line.split_once(':').map_or("", |(_, v)| v);
+    let mut sizes = Vec::new();
+    let mut custom = false;
+    for value in values.split_whitespace().map(|v| v.trim_start_matches('*')) {
+        if value.starts_with("Custom.") {
+            custom = true;
+        } else {
+            sizes.push(value.to_string());
+        }
+    }
+    (sizes, custom)
+}
+
+pub fn paper(printer: &str, label: &LabelConfig) -> Paper {
+    let (sizes, custom) = page_sizes(printer);
+    let wanted = (label.width_mm, label.height_mm);
+    match sizes.into_iter().find(|s| media::cups_size(s).is_some_and(|size| media::same_size(size, wanted))) {
+        Some(name) => Paper::Label(name),
+        None if custom => Paper::Custom,
+        None => Paper::Default,
+    }
+}
+
 pub fn print(printer: &str, data: &LabelData, label: &LabelConfig, copies: u32) -> anyhow::Result<()> {
     static JOBS: AtomicU32 = AtomicU32::new(0);
     let bitmap = label::render(data, label.width_mm, label.height_mm, label.dpi as f32 / 25.4);
     let document = pdf::single_page(&bitmap, label.width_mm, label.height_mm);
     let path = std::env::temp_dir()
-        .join(format!("label-station-{}-{}.pdf", std::process::id(), JOBS.fetch_add(1, Ordering::Relaxed)));
+        .join(format!("krakiteque-{}-{}.pdf", std::process::id(), JOBS.fetch_add(1, Ordering::Relaxed)));
     std::fs::write(&path, document).with_context(|| format!("{}", path.display()))?;
 
-    let output = Command::new("lp")
-        .args(["-d", printer, "-n", &copies.to_string(), "-t", "Label Station", "-o", "fit-to-page", "--"])
-        .arg(&path)
-        .output();
+    let mut lp = Command::new("lp");
+    lp.args(["-d", printer, "-n", &copies.to_string(), "-t", "Krakiteque", "-o", "fit-to-page"]);
+    match paper(printer, label) {
+        Paper::Label(name) => {
+            lp.arg("-o").arg(format!("PageSize={name}"));
+        }
+        Paper::Custom => {
+            lp.arg("-o").arg(format!("PageSize=Custom.{}x{}mm", label.width_mm, label.height_mm));
+        }
+        Paper::Default => {}
+    }
+    let output = lp.arg("--").arg(&path).output();
     // lp has copied the file into the spool by the time it returns.
     let _ = std::fs::remove_file(&path);
     let output = output.context(tr("cannot run lp (is CUPS installed?)"))?;

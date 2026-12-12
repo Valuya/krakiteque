@@ -13,6 +13,9 @@ pub struct Config {
     pub printer: String,
     /// Labels printed per scan.
     pub copies: u32,
+    /// Print as soon as a product is scanned. Off: the label is shown first,
+    /// and printed with the Print button or Enter.
+    pub auto_print: bool,
     pub odoo: OdooConfig,
     pub label: LabelConfig,
 }
@@ -43,7 +46,13 @@ pub struct LabelConfig {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { printer: String::new(), copies: 1, odoo: OdooConfig::default(), label: LabelConfig::default() }
+        Config {
+            printer: String::new(),
+            copies: 1,
+            auto_print: true,
+            odoo: OdooConfig::default(),
+            label: LabelConfig::default(),
+        }
     }
 }
 
@@ -62,12 +71,12 @@ impl OdooConfig {
 }
 
 pub fn path() -> PathBuf {
-    if let Some(p) = std::env::var_os("LABEL_STATION_CONFIG") {
+    if let Some(p) = std::env::var_os("KRAKITEQUE_CONFIG") {
         return PathBuf::from(p);
     }
-    directories::ProjectDirs::from("be", "Valuya", "label-station")
+    directories::ProjectDirs::from("be", "Valuya", "krakiteque")
         .map(|d| d.config_dir().join("config.toml"))
-        .unwrap_or_else(|| PathBuf::from("label-station.toml"))
+        .unwrap_or_else(|| PathBuf::from("krakiteque.toml"))
 }
 
 impl Config {
@@ -119,6 +128,7 @@ mod tests {
         let cfg: Config = toml::from_str("printer = \"DYMO\"\n[odoo]\nurl = \"https://x\"\n").unwrap();
         assert_eq!(cfg.printer, "DYMO");
         assert_eq!(cfg.copies, 1);
+        assert!(cfg.auto_print);
         assert_eq!(cfg.label.width_mm, 57.0);
         assert_eq!(cfg.label.height_mm, 32.0);
         assert!(!cfg.odoo.is_complete());

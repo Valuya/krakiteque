@@ -1,4 +1,4 @@
-# Label Station
+# Krakiteque
 
 Scan a product, its label comes out of the label printer. Nothing to click.
 
@@ -10,6 +10,8 @@ Scan a product, its label comes out of the label printer. Nothing to click.
 - The label is Odoo's own Dymo product label (57 × 32 mm, Dymo 11354): barcode
   and digits, product name, internal reference, price with small cents. It is
   drawn by the application, so a label takes a fraction of a second.
+- *Print automatically* (on by default): off, a scan shows the label first and
+  Enter or the *Print* button prints it.
 - Printer and number of labels per scan are remembered. The last labels are
   listed, each with a button to print it again. An unknown code shows in red
   and beeps.
@@ -22,10 +24,10 @@ Scan a product, its label comes out of the label printer. Nothing to click.
 ### Ubuntu
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Valuya/label-station/main/install/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Valuya/krakiteque/main/install/install.sh | sh
 ```
 
-This puts `label-station` in `~/.local/bin` and adds "Product labels" to the
+This puts `krakiteque` in `~/.local/bin` and adds "Krakiteque" to the
 applications menu. Running it again updates. From a checkout,
 `install/install.sh --local` builds and installs that code instead (needs
 [Rust](https://rustup.rs)).
@@ -35,31 +37,33 @@ applications menu. Running it again updates. From a checkout,
 In PowerShell (no administrator rights needed):
 
 ```powershell
-irm https://raw.githubusercontent.com/Valuya/label-station/main/install/install.ps1 | iex
+irm https://raw.githubusercontent.com/Valuya/krakiteque/main/install/install.ps1 | iex
 ```
 
-This downloads the program into `%LOCALAPPDATA%\Programs\LabelStation`, adds an
-"Etiquettes produits" shortcut on the desktop and in the Start menu, and starts
+This downloads the program into `%LOCALAPPDATA%\Programs\Krakiteque`, adds an
+"Krakiteque" shortcut on the desktop and in the Start menu, and starts
 it. Running it again updates. It is one line to paste, so it can be done over
 any remote session, or dictated.
 
-Alternatively, download `label-station-windows-x86_64.exe` from the
-[latest release](https://github.com/Valuya/label-station/releases/latest) and
+Alternatively, download `krakiteque-windows-x86_64.exe` from the
+[latest release](https://github.com/Valuya/krakiteque/releases/latest) and
 run it from anywhere: it is a single file with nothing to install. Windows may
 warn about an unknown publisher (the program is not signed): "More info" → "Run
 anyway".
 
 > While the repository is private, the two one-liners cannot download anything.
-> Use `gh release download --repo Valuya/label-station` instead, or send the
+> Use `gh release download --repo Valuya/krakiteque` instead, or send the
 > `.exe` over.
 
 ## Set up
 
-1. **The printer.** Install it as usual and make the label size its default
-   paper: on Windows, *Printers & scanners → the printer → Printing
-   preferences* (for a Dymo LabelWriter: "11354 Multi-Purpose", 57 mm × 32 mm);
-   on Ubuntu, the printer's default media in *Settings → Printers*. Label
-   Station prints on whatever is set there.
+1. **The printer.** Install it as usual, with its maker's driver. Krakiteque
+   picks the driver's paper of the label's size by itself (for a Dymo
+   LabelWriter: "11354 Multi-Purpose", 57 × 32 mm) and says so under the
+   printer list; if the driver has none, it prints on the printer's default
+   paper, scaled, and says that instead. On Ubuntu, the Dymo driver with that
+   paper is `sudo apt install printer-driver-dymo` (CUPS's own generic Dymo
+   driver lacks it).
 2. **Odoo.** Open *Settings* in the window and fill in:
    - *Odoo address*, e.g. `https://www.example.com`;
    - *API key*: in Odoo, *My profile → Account security → New API key*. The
@@ -76,12 +80,13 @@ Then scan. Keep the window in front: the scan field takes the keyboard whenever
 nothing else is being typed in.
 
 The settings live in a `config.toml` whose path is shown under *Settings* (and
-by `label-station --config`); it holds the API key, so it is readable by its
+by `krakiteque --config`); it holds the API key, so it is readable by its
 owner only. Things the window does not show can be changed there:
 
 ```toml
 printer = "DYMO LabelWriter 450"
 copies = 1
+auto_print = true
 
 [odoo]
 url = "https://www.example.com"
@@ -99,11 +104,13 @@ decimal_separator = ","
 ## How it prints
 
 - **Windows**: through the Windows spooler (GDI), at the printer's own
-  resolution, on the paper of its printing preferences. If the driver holds the
+  resolution, on the driver's paper of the label's size (else the paper of its
+  printing preferences). If the driver holds the
   label the other way round, the label is turned; if the printable area is a bit
   smaller than the label, it is shrunk to fit, never enlarged.
 - **Linux**: a PDF of exactly the label's size goes to CUPS (`lp -o
-  fit-to-page`), which prints it on the printer's default media.
+  fit-to-page`), on the driver's page size of the label's size (`PageSize=w162h90`
+  for a Dymo 11354), else a custom size, else the default media.
 
 Barcodes follow Odoo: EAN-13 / EAN-8 when the check digit is right, Code 128
 otherwise. Each bar is a whole number of printer dots wide, so the edges stay
@@ -115,24 +122,24 @@ printed without a pricelist.
 ## Command line
 
 ```
-label-station                      open the window
-label-station --printers           list the printers
-label-station --sample FILE.png    draw the test label into a picture
-label-station --print-sample       print the test label
-label-station --render CODE FILE.png
+krakiteque                      open the window
+krakiteque --printers           list the printers
+krakiteque --sample FILE.png    draw the test label into a picture
+krakiteque --print-sample       print the test label
+krakiteque --render CODE FILE.png
                                    draw the label of a product, without printing
-label-station --print CODE         print the label of a product
-label-station --config             show where the settings are kept
-label-station --version
+krakiteque --print CODE         print the label of a product
+krakiteque --config             show where the settings are kept
+krakiteque --version
 ```
 
 `--sample` and `--render` also take a `.pdf` name on Linux: the very document
 handed to CUPS. On Windows the release build has no console: these print
 nothing there, but still do their work.
 
-For trials: `LABEL_STATION_DRY_RUN=1` does everything but send the label to the
-printer; `LABEL_STATION_LANG=fr` or `en` forces the language;
-`LABEL_STATION_CONFIG=path` uses another settings file.
+For trials: `KRAKITEQUE_DRY_RUN=1` does everything but send the label to the
+printer; `KRAKITEQUE_LANG=fr` or `en` forces the language;
+`KRAKITEQUE_CONFIG=path` uses another settings file.
 
 ## Develop
 
