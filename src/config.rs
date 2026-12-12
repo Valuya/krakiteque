@@ -43,6 +43,9 @@ pub struct LabelConfig {
     /// in 0.4: dropped, as the label's sideways printing came from forcing a
     /// paper the roll did not have.)
     pub rotate: bool,
+    /// The driver's paper to print on, by its name in the driver: the one of
+    /// the roll in the printer. Empty: chosen automatically.
+    pub paper: String,
     /// Resolution used where the printer's own is unknown (Linux, previews).
     pub dpi: u32,
     /// Decimal separator of the price.
@@ -65,7 +68,7 @@ impl Default for LabelConfig {
     /// Odoo's "Dymo Label Sheet" paper format: 57 × 32 mm (Dymo 11354), on a
     /// 300 dpi LabelWriter.
     fn default() -> Self {
-        LabelConfig { width_mm: 57.0, height_mm: 32.0, rotate: false, dpi: 300, decimal_separator: ",".into() }
+        LabelConfig { width_mm: 57.0, height_mm: 32.0, rotate: false, paper: String::new(), dpi: 300, decimal_separator: ",".into() }
     }
 }
 

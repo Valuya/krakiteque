@@ -52,8 +52,16 @@ fn page_sizes(printer: &str) -> (Vec<String>, bool) {
     (sizes, custom)
 }
 
+pub fn papers(printer: &str) -> Vec<(String, (f32, f32))> {
+    let (sizes, _) = page_sizes(printer);
+    sizes.into_iter().filter_map(|s| media::cups_size(&s).filter(|size| super::is_label(*size)).map(|size| (s, size))).collect()
+}
+
 pub fn paper(printer: &str, label: &LabelConfig) -> Paper {
     let (sizes, custom) = page_sizes(printer);
+    if !label.paper.is_empty() && sizes.contains(&label.paper) {
+        return Paper::Label(label.paper.clone());
+    }
     let wanted = (label.width_mm, label.height_mm);
     match sizes.into_iter().find(|s| media::cups_size(s).is_some_and(|size| media::same_size(size, wanted))) {
         Some(name) => Paper::Label(name),

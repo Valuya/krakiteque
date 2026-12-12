@@ -45,6 +45,21 @@ pub enum Paper {
     Default,
 }
 
+/// The label-sized papers the driver of `printer` offers: name and size in
+/// mm, to pick the one of the roll.
+pub fn papers(printer: &str) -> Vec<(String, (f32, f32))> {
+    if printer.trim().is_empty() {
+        return Vec::new();
+    }
+    system::papers(printer)
+}
+
+/// Labels are small; office paper is not. Address labels are 89 mm long,
+/// shipping labels 159.
+fn is_label(size: (f32, f32)) -> bool {
+    size.0 > 0.0 && size.1 > 0.0 && size.0.max(size.1) <= 160.0
+}
+
 /// The paper the label will be printed on, by `printer`.
 pub fn paper(printer: &str, label: &LabelConfig) -> Paper {
     if printer.trim().is_empty() {

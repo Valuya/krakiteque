@@ -129,9 +129,20 @@ fn label_paper(printer: &str, label: &LabelConfig) -> Option<Sheet> {
     sheets(printer).into_iter().find(|s| media::same_size(s.size, wanted))
 }
 
-/// Labels are small; office paper is not. Address labels are 89 mm long.
 fn is_label(size: (f32, f32)) -> bool {
-    size.0 > 0.0 && size.1 > 0.0 && size.0.max(size.1) <= 120.0
+    super::is_label(size)
+}
+
+pub fn papers(printer: &str) -> Vec<(String, (f32, f32))> {
+    sheets(printer).into_iter().filter(|s| is_label(s.size)).map(|s| (s.name, s.size)).collect()
+}
+
+/// The paper picked in the settings, if the driver has it.
+fn chosen_paper(printer: &str, label: &LabelConfig) -> Option<Sheet> {
+    if label.paper.is_empty() {
+        return None;
+    }
+    sheets(printer).into_iter().find(|s| s.name == label.paper)
 }
 
 /// The paper of the printer's own settings, when it is a label: on a
@@ -152,7 +163,7 @@ fn own_label_paper(printer: &str) -> Option<Sheet> {
 }
 
 pub fn paper(printer: &str, label: &LabelConfig) -> Paper {
-    match own_label_paper(printer).or_else(|| label_paper(printer, label)) {
+    match chosen_paper(printer, label).or_else(|| own_label_paper(printer)).or_else(|| label_paper(printer, label)) {
         Some(sheet) => Paper::Label(sheet.describe()),
         None => Paper::Default,
     }
@@ -218,11 +229,14 @@ pub fn print(printer: &str, art: &dyn Artwork, label: &LabelConfig, copies: u32)
     // The printer's own settings, on the label's paper when its driver has it.
     // The roll's own paper first; else the driver's paper of the label's
     // size; else whatever the printer is set to.
-    let (paper, settings) = match own_label_paper(printer) {
+    let (paper, settings) = match chosen_paper(printer, label) {
+        Some(sheet) => (sheet.describe(), settings_with_paper(printer, sheet.id)),
+        None => match own_label_paper(printer) {
         Some(sheet) => (format!("{} {}", tr("roll's"), sheet.describe()), own_settings(printer)),
         None => match label_paper(printer, label) {
             Some(sheet) => (sheet.describe(), settings_with_paper(printer, sheet.id)),
             None => (tr("printer's default").to_string(), None),
+        },
         },
     };
     let devmode = settings.as_ref().map_or(null(), |s| s.as_ptr().cast::<DEVMODEW>());

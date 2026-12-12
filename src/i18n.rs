@@ -52,6 +52,8 @@ const FRENCH: &[(&str, &str)] = &[
     ("printer's default", "celui de l'imprimante"),
     ("label turned", "étiquette tournée"),
     ("roll's", "du rouleau :"),
+    ("Paper (the roll's)", "Papier (celui du rouleau)"),
+    ("Automatic", "Automatique"),
     ("label not turned", "étiquette non tournée"),
     // Fun labels
     ("Fun label", "Étiquette rigolote"),

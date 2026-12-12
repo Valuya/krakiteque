@@ -87,6 +87,9 @@ struct Settings {
     width_mm: f32,
     height_mm: f32,
     rotate: bool,
+    /// The driver's paper ("" = automatic), and the label-sized ones it has.
+    paper: String,
+    papers: Vec<(String, (f32, f32))>,
     check: Check,
 }
 
@@ -818,6 +821,23 @@ impl App {
                 ui.label(RichText::new(name).color(INK));
                 test = ui.add_enabled(!printer.is_empty(), Button::new(tr("Print a test label"))).clicked();
             });
+            // The roll's paper: picking it also sets the label's size.
+            ui.horizontal(|ui| {
+                ui.label(tr("Paper (the roll's)"));
+                let shown = if settings.paper.is_empty() { tr("Automatic").to_string() } else { settings.paper.clone() };
+                egui::ComboBox::from_id_salt("paper").selected_text(shown).width(300.0).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut settings.paper, String::new(), tr("Automatic"));
+                    for (name, size) in &settings.papers {
+                        let text = format!("{name}  —  {} × {} mm", mm(size.0.min(size.1)), mm(size.0.max(size.1)));
+                        if ui.selectable_label(settings.paper == *name, text).clicked() {
+                            settings.paper = name.clone();
+                            // The label lies along the roll: long side first.
+                            settings.width_mm = size.0.max(size.1).round();
+                            settings.height_mm = size.0.min(size.1).round();
+                        }
+                    }
+                });
+            });
 
             ui.add_space(16.0);
             let file = format!("{} {}", tr("Settings file:"), config::path().display());
@@ -835,6 +855,7 @@ impl App {
         tried.label.width_mm = settings.width_mm;
         tried.label.height_mm = settings.height_mm;
         tried.label.rotate = settings.rotate;
+        tried.label.paper = settings.paper.clone();
         if check {
             settings.check = Check::Running;
         }
@@ -888,6 +909,8 @@ impl Settings {
             width_mm: cfg.label.width_mm,
             height_mm: cfg.label.height_mm,
             rotate: cfg.label.rotate,
+            paper: cfg.label.paper.clone(),
+            papers: printer::papers(&cfg.printer),
             check: Check::NotRun,
         }
     }
