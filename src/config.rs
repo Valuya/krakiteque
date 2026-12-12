@@ -1,0 +1,135 @@
+//! Settings, kept in a TOML file in the user's configuration directory.
+
+use std::path::PathBuf;
+
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Name of the label printer, as the system lists it. Empty: the system's
+    /// default printer.
+    pub printer: String,
+    /// Labels printed per scan.
+    pub copies: u32,
+    pub odoo: OdooConfig,
+    pub label: LabelConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OdooConfig {
+    /// Base address, e.g. `https://www.example.com`.
+    pub url: String,
+    /// Database name. Only needed when the server hosts several.
+    pub database: String,
+    /// API key of the Odoo user (Preferences → Account security).
+    pub api_key: String,
+    /// Language of the product names, e.g. `fr_BE`. Empty: the user's own.
+    pub lang: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LabelConfig {
+    pub width_mm: f32,
+    pub height_mm: f32,
+    /// Resolution used where the printer's own is unknown (Linux, previews).
+    pub dpi: u32,
+    /// Decimal separator of the price.
+    pub decimal_separator: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { printer: String::new(), copies: 1, odoo: OdooConfig::default(), label: LabelConfig::default() }
+    }
+}
+
+impl Default for LabelConfig {
+    /// Odoo's "Dymo Label Sheet" paper format: 57 × 32 mm (Dymo 11354), on a
+    /// 300 dpi LabelWriter.
+    fn default() -> Self {
+        LabelConfig { width_mm: 57.0, height_mm: 32.0, dpi: 300, decimal_separator: ",".into() }
+    }
+}
+
+impl OdooConfig {
+    pub fn is_complete(&self) -> bool {
+        !self.url.trim().is_empty() && !self.api_key.trim().is_empty()
+    }
+}
+
+pub fn path() -> PathBuf {
+    if let Some(p) = std::env::var_os("LABEL_STATION_CONFIG") {
+        return PathBuf::from(p);
+    }
+    directories::ProjectDirs::from("be", "Valuya", "label-station")
+        .map(|d| d.config_dir().join("config.toml"))
+        .unwrap_or_else(|| PathBuf::from("label-station.toml"))
+}
+
+impl Config {
+    /// The saved settings, or the defaults when there are none yet.
+    pub fn load() -> anyhow::Result<Config> {
+        let path = path();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let mut cfg: Config = toml::from_str(&text).with_context(|| format!("{}", path.display()))?;
+                cfg.copies = cfg.copies.clamp(1, 99);
+                Ok(cfg)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(e).with_context(|| format!("{}", path.display())),
+        }
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        let path = path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let text = toml::to_string_pretty(self)?;
+        write_private(&path, &text).with_context(|| format!("{}", path.display()))
+    }
+}
+
+/// The file holds an API key: readable by its owner only.
+#[cfg(unix)]
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(text.as_bytes())
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    std::fs::write(path, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_keys_take_their_defaults() {
+        let cfg: Config = toml::from_str("printer = \"DYMO\"\n[odoo]\nurl = \"https://x\"\n").unwrap();
+        assert_eq!(cfg.printer, "DYMO");
+        assert_eq!(cfg.copies, 1);
+        assert_eq!(cfg.label.width_mm, 57.0);
+        assert_eq!(cfg.label.height_mm, 32.0);
+        assert!(!cfg.odoo.is_complete());
+    }
+
+    #[test]
+    fn round_trip() {
+        let mut cfg = Config::default();
+        cfg.odoo.api_key = "k".into();
+        cfg.copies = 3;
+        let back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back, cfg);
+    }
+}

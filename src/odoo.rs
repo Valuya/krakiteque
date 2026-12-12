@@ -1,0 +1,221 @@
+//! Product lookup through Odoo's JSON-2 API (`POST /json/2/<model>/<method>`,
+//! authenticated by an API key).
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use anyhow::{Context, anyhow, bail};
+use serde_json::{Value, json};
+
+use crate::config::OdooConfig;
+use crate::i18n::tr;
+use crate::label::{LabelData, Price};
+
+pub struct Client {
+    cfg: OdooConfig,
+    agent: ureq::Agent,
+    currencies: HashMap<i64, Currency>,
+}
+
+#[derive(Debug, Clone)]
+struct Currency {
+    symbol: String,
+    before: bool,
+    decimals: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct Product {
+    pub name: String,
+    pub barcode: Option<String>,
+    pub default_code: Option<String>,
+    pub price: f64,
+    currency_id: Option<i64>,
+}
+
+impl Client {
+    pub fn new(cfg: OdooConfig) -> Client {
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(20)))
+            // Odoo answers errors with a JSON body worth reading.
+            .http_status_as_error(false);
+        #[cfg(windows)]
+        let config = config.tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        );
+        Client { cfg, agent: config.build().into(), currencies: HashMap::new() }
+    }
+
+    pub fn config(&self) -> &OdooConfig {
+        &self.cfg
+    }
+
+    fn call(&self, model: &str, method: &str, mut args: Value) -> anyhow::Result<Value> {
+        let base = self.cfg.url.trim().trim_end_matches('/');
+        if !self.cfg.lang.trim().is_empty() {
+            args["context"]["lang"] = json!(self.cfg.lang.trim());
+        }
+        let mut request = self
+            .agent
+            .post(format!("{base}/json/2/{model}/{method}"))
+            .header("Authorization", format!("bearer {}", self.cfg.api_key.trim()));
+        if !self.cfg.database.trim().is_empty() {
+            request = request.header("X-Odoo-Database", self.cfg.database.trim());
+        }
+        let mut response = request.send_json(&args).with_context(|| format!("{} {base}", tr("cannot reach")))?;
+        let status = response.status().as_u16();
+        let text = response.body_mut().read_to_string().unwrap_or_default();
+        if !(200..300).contains(&status) {
+            bail!("{}", describe_error(status, &text));
+        }
+        serde_json::from_str(&text).with_context(|| format!("{} {base}", tr("unexpected answer from")))
+    }
+
+    /// Checks the address and the key; answers the number of products visible.
+    pub fn check(&self) -> anyhow::Result<u64> {
+        let count = self.call("product.product", "search_count", json!({ "domain": [] }))?;
+        count.as_u64().ok_or_else(|| anyhow!("unexpected answer: {count}"))
+    }
+
+    /// Products matching a scanned code: by barcode, else by internal reference.
+    pub fn find(&self, code: &str) -> anyhow::Result<Vec<Product>> {
+        for field in ["barcode", "default_code"] {
+            let found = self.call(
+                "product.product",
+                "search_read",
+                json!({
+                    "domain": [[field, "=", code]],
+                    "fields": ["display_name", "barcode", "default_code", "lst_price", "currency_id"],
+                    "limit": 10,
+                    // Like the label report: the name without "[reference]".
+                    "context": { "display_default_code": false },
+                }),
+            )?;
+            let products: Vec<Product> = found.as_array().map(|rows| rows.iter().map(product).collect()).unwrap_or_default();
+            if !products.is_empty() {
+                return Ok(products);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// What goes on the label of `product`, price formatted in its currency.
+    pub fn label(&mut self, product: &Product, decimal_separator: &str) -> LabelData {
+        let currency = product.currency_id.and_then(|id| self.currency(id)).unwrap_or(Currency {
+            symbol: "€".into(),
+            before: false,
+            decimals: 2,
+        });
+        let (whole, cents) = split_amount(product.price, currency.decimals, decimal_separator);
+        let (prefix, suffix) = if currency.before {
+            (format!("{}\u{a0}", currency.symbol), String::new())
+        } else {
+            (String::new(), format!("\u{a0}{}", currency.symbol))
+        };
+        LabelData {
+            name: product.name.clone(),
+            barcode: product.barcode.clone(),
+            default_code: product.default_code.clone(),
+            price: Some(Price { prefix, whole, cents, suffix }),
+        }
+    }
+
+    fn currency(&mut self, id: i64) -> Option<Currency> {
+        if let Some(c) = self.currencies.get(&id) {
+            return Some(c.clone());
+        }
+        let rows = self
+            .call("res.currency", "read", json!({ "ids": [id], "fields": ["symbol", "position", "decimal_places"] }))
+            .ok()?;
+        let row = rows.get(0)?;
+        let currency = Currency {
+            symbol: row["symbol"].as_str().unwrap_or("€").to_string(),
+            before: row["position"].as_str() == Some("before"),
+            decimals: row["decimal_places"].as_u64().unwrap_or(2) as usize,
+        };
+        self.currencies.insert(id, currency.clone());
+        Some(currency)
+    }
+}
+
+fn product(row: &Value) -> Product {
+    // Odoo answers `false` for an empty text field.
+    let text = |key: &str| row[key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    Product {
+        name: text("display_name").unwrap_or_default(),
+        barcode: text("barcode"),
+        default_code: text("default_code"),
+        price: row["lst_price"].as_f64().unwrap_or(0.0),
+        currency_id: row["currency_id"].get(0).and_then(Value::as_i64),
+    }
+}
+
+fn describe_error(status: u16, body: &str) -> String {
+    let message = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v["message"].as_str().map(str::to_string))
+        .filter(|m| !m.is_empty());
+    match (status, message) {
+        (401 | 403, _) => format!("{} (HTTP {status})", tr("Odoo refused the API key")),
+        (404, _) => format!("{} (HTTP 404)", tr("Odoo address or database not found")),
+        (_, Some(m)) => format!("{} (HTTP {status}): {m}", tr("Odoo error")),
+        (_, None) => format!("{} (HTTP {status})", tr("Odoo error")),
+    }
+}
+
+/// `1234.5` → (`"1 234,"`, `"50"`): the label prints the cents smaller, like
+/// Odoo's `label_price` monetary widget.
+fn split_amount(amount: f64, decimals: usize, separator: &str) -> (String, String) {
+    let formatted = format!("{:.*}", decimals, amount.abs());
+    let (whole, cents) = formatted.split_once('.').unwrap_or((&formatted, ""));
+    let mut grouped = String::new();
+    for (i, digit) in whole.chars().enumerate() {
+        if i > 0 && (whole.len() - i) % 3 == 0 {
+            grouped.push('\u{a0}');
+        }
+        grouped.push(digit);
+    }
+    if amount < 0.0 {
+        grouped.insert(0, '-');
+    }
+    if !cents.is_empty() {
+        grouped.push_str(separator);
+    }
+    (grouped, cents.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn amounts() {
+        assert_eq!(split_amount(12.95, 2, ","), ("12,".into(), "95".into()));
+        assert_eq!(split_amount(5.0, 2, ","), ("5,".into(), "00".into()));
+        assert_eq!(split_amount(1234.5, 2, ","), ("1\u{a0}234,".into(), "50".into()));
+        assert_eq!(split_amount(19.999, 2, "."), ("20.".into(), "00".into()));
+        assert_eq!(split_amount(1500.0, 0, ","), ("1\u{a0}500".into(), "".into()));
+    }
+
+    #[test]
+    fn false_fields_are_empty() {
+        let row = json!({
+            "display_name": "Doudou lapin", "barcode": false, "default_code": "NAPO-1",
+            "lst_price": 24.9, "currency_id": [125, "EUR"],
+        });
+        let p = product(&row);
+        assert_eq!(p.name, "Doudou lapin");
+        assert_eq!(p.barcode, None);
+        assert_eq!(p.default_code.as_deref(), Some("NAPO-1"));
+        assert_eq!(p.currency_id, Some(125));
+    }
+
+    #[test]
+    fn errors_are_readable() {
+        assert!(describe_error(401, "").contains("API key"));
+        assert_eq!(describe_error(500, r#"{"message": "boom"}"#), "Odoo error (HTTP 500): boom");
+    }
+}

@@ -1,0 +1,395 @@
+//! Draws a product label with the layout of Odoo's Dymo label report
+//! (`product.report_simple_label_dymo`, 57 × 32 mm): barcode and its digits,
+//! product name, internal reference bottom left, price bottom right with the
+//! cents printed smaller.
+//!
+//! Sizes below are the report's CSS pixels (96 per inch); the drawing is scaled
+//! to the printer's resolution, and to the label size if it is not 57 × 32.
+
+use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont, point};
+
+use crate::barcode;
+
+const REGULAR: &[u8] = include_bytes!("../assets/fonts/Lato-Regular.ttf");
+const BOLD: &[u8] = include_bytes!("../assets/fonts/Lato-Bold.ttf");
+
+/// The design's own size, in millimetres.
+pub const DESIGN_WIDTH_MM: f32 = 57.0;
+pub const DESIGN_HEIGHT_MM: f32 = 32.0;
+
+const CSS_PX_PER_MM: f32 = 96.0 / 25.4;
+/// `.o_label_sheet` padding: 2 mm.
+const PAD: f32 = 2.0 * CSS_PX_PER_MM;
+/// Report font size (16px) at the Dymo sheet's 90 %.
+const FONT: f32 = 14.4;
+/// `barcode_size` of the Dymo report.
+const BARCODE_WIDTH: f32 = 45.5 * CSS_PX_PER_MM;
+const BARCODE_HEIGHT: f32 = 7.5 * CSS_PX_PER_MM;
+
+#[derive(Debug, Clone, Default)]
+pub struct LabelData {
+    pub name: String,
+    pub barcode: Option<String>,
+    pub default_code: Option<String>,
+    pub price: Option<Price>,
+}
+
+/// A formatted amount: `prefix` + `whole` + smaller `cents` + `suffix`.
+#[derive(Debug, Clone, Default)]
+pub struct Price {
+    pub prefix: String,
+    pub whole: String,
+    pub cents: String,
+    pub suffix: String,
+}
+
+impl Price {
+    pub fn text(&self) -> String {
+        format!("{}{}{}{}", self.prefix, self.whole, self.cents, self.suffix)
+    }
+}
+
+impl LabelData {
+    /// A label that needs no Odoo, for print tests.
+    pub fn sample() -> LabelData {
+        LabelData {
+            name: "Label Station — test label / étiquette de test".into(),
+            barcode: Some("5412345678908".into()),
+            default_code: Some("TEST-001".into()),
+            price: Some(Price { prefix: String::new(), whole: "12,".into(), cents: "95".into(), suffix: "\u{a0}€".into() }),
+        }
+    }
+}
+
+/// An 8-bit greyscale picture, 0 = black, 255 = white. Labels only ever hold
+/// those two values: thermal printers have no grey.
+#[derive(Debug, Clone)]
+pub struct Bitmap {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+impl Bitmap {
+    fn new(width: u32, height: u32) -> Bitmap {
+        Bitmap { width, height, pixels: vec![255; (width * height) as usize] }
+    }
+
+    /// The picture turned a quarter turn clockwise.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn rotated(&self) -> Bitmap {
+        let mut out = Bitmap::new(self.height, self.width);
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let (nx, ny) = (self.height - 1 - y, x);
+                out.pixels[(ny * out.width + nx) as usize] = self.pixels[(y * self.width + x) as usize];
+            }
+        }
+        out
+    }
+
+    pub fn write_png(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let mut encoder = png::Encoder::new(file, self.width, self.height);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header()?.write_image_data(&self.pixels)?;
+        Ok(())
+    }
+}
+
+/// Area drawing is confined to, in CSS pixels: `overflow: hidden` of the report.
+#[derive(Clone, Copy)]
+struct Clip {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+struct Painter {
+    bitmap: Bitmap,
+    /// Device pixels per CSS pixel.
+    scale: f32,
+    /// Device position of the design's top-left corner.
+    origin: (f32, f32),
+    regular: FontRef<'static>,
+    bold: FontRef<'static>,
+}
+
+/// Draws `data` on a label of `width_mm` × `height_mm` at `px_per_mm`.
+pub fn render(data: &LabelData, width_mm: f32, height_mm: f32, px_per_mm: f32) -> Bitmap {
+    let width = (width_mm * px_per_mm).round().max(1.0);
+    let height = (height_mm * px_per_mm).round().max(1.0);
+    // Another label size keeps the design's proportions, centred.
+    let fit = (width_mm / DESIGN_WIDTH_MM).min(height_mm / DESIGN_HEIGHT_MM);
+    let scale = fit * px_per_mm / CSS_PX_PER_MM;
+    let design = (DESIGN_WIDTH_MM * CSS_PX_PER_MM * scale, DESIGN_HEIGHT_MM * CSS_PX_PER_MM * scale);
+    let mut painter = Painter {
+        bitmap: Bitmap::new(width as u32, height as u32),
+        scale,
+        origin: ((width - design.0) / 2.0, (height - design.1) / 2.0),
+        regular: FontRef::try_from_slice(REGULAR).expect("embedded font"),
+        bold: FontRef::try_from_slice(BOLD).expect("embedded font"),
+    };
+    painter.label(data);
+    let mut bitmap = painter.bitmap;
+    for p in &mut bitmap.pixels {
+        *p = if *p < 128 { 0 } else { 255 };
+    }
+    bitmap
+}
+
+impl Painter {
+    fn label(&mut self, data: &LabelData) {
+        let regular = self.regular.clone();
+        let bold = self.bold.clone();
+        let left = PAD;
+        let right = DESIGN_WIDTH_MM * CSS_PX_PER_MM - PAD;
+        let bottom = DESIGN_HEIGHT_MM * CSS_PX_PER_MM - PAD;
+        let mut y = PAD;
+
+        // Barcode, then its digits (`.o_label_small_barcode`: 0.6em).
+        if let Some(code) = data.barcode.as_deref().filter(|c| !c.is_empty()) {
+            let small = FONT * 0.6;
+            if let Some(bars) = barcode::modules(code) {
+                self.bars(&bars, left + 4.0, y, BARCODE_WIDTH, BARCODE_HEIGHT);
+                // The image sits on a text baseline: room for the descenders.
+                y += BARCODE_HEIGHT + small * 0.3;
+            }
+            let box_height = small * 1.7;
+            let clip = Clip { left: left + 4.0, top: y, right: right - 4.0, bottom: y + box_height };
+            self.text(&regular, small, left + 8.0, baseline_of(&regular, small, y + 2.0, small * 1.2), code, clip);
+            y += box_height;
+        }
+
+        // Product name: `line-height: 100%`, 3em high, what does not fit is cut.
+        let name_height = (FONT * 3.0).min(bottom - FONT * 1.5 - y);
+        let clip = Clip { left, top: y, right, bottom: y + name_height };
+        let lines = wrap(&regular, FONT, &data.name, right - left - 8.0);
+        for (i, line) in lines.iter().take(3).enumerate() {
+            let top = y + 1.0 + i as f32 * FONT;
+            self.text(&regular, FONT, left + 4.0, baseline_of(&regular, FONT, top, FONT), line, clip);
+        }
+        y += name_height;
+
+        // Last row: internal reference on the left, price on the right.
+        let row = FONT * 1.5;
+        let clip = Clip { left, top: y, right, bottom: y + row };
+        if let Some(code) = data.default_code.as_deref().filter(|c| !c.is_empty()) {
+            let size = FONT * 0.6 * 0.875;
+            let column = Clip { right: left + (right - left) * 0.4, ..clip };
+            self.text(&regular, size, left + 4.0, baseline_of(&regular, size, y + 2.0, FONT * 0.6 * 1.5), code, column);
+        }
+        if let Some(price) = &data.price {
+            let size = FONT * 0.9;
+            let parts = [(&price.prefix, size), (&price.whole, size), (&price.cents, size * 0.5), (&price.suffix, size)];
+            let total: f32 = parts.iter().map(|(text, size)| width_of(&bold, *size, text)).sum();
+            // `.o_label_price_small`: 2 mm to the right of the amount.
+            let mut x = right - 4.0 - PAD - total;
+            let baseline = baseline_of(&bold, size, y, row);
+            for (text, part_size) in parts {
+                self.text(&bold, part_size, x, baseline, text, clip);
+                x += width_of(&bold, part_size, text);
+            }
+        }
+    }
+
+    /// Black bars, each module a whole number of printer dots wide so that the
+    /// edges stay sharp; left-aligned in the area like the report's image.
+    fn bars(&mut self, bars: &[bool], x: f32, y: f32, width: f32, height: f32) {
+        let x0 = (self.origin.0 + x * self.scale).round();
+        let top = (self.origin.1 + y * self.scale).round() as i64;
+        let bottom = (self.origin.1 + (y + height) * self.scale).round() as i64;
+        let available = width * self.scale;
+        let module = (available / bars.len() as f32).floor();
+        // Too many modules for whole dots: squeeze them into the area.
+        let module = if module >= 1.0 { module } else { available / bars.len() as f32 };
+        for (i, _) in bars.iter().enumerate().filter(|(_, black)| **black) {
+            let from = (x0 + i as f32 * module).round() as i64;
+            let to = (x0 + (i + 1) as f32 * module).round() as i64;
+            for py in top..bottom {
+                for px in from..to.max(from + 1) {
+                    self.darken(px, py, 1.0);
+                }
+            }
+        }
+    }
+
+    /// Text from `x`, sitting on `baseline` (CSS pixels), cut at `clip`.
+    fn text(&mut self, font: &FontRef<'static>, size: f32, x: f32, baseline: f32, text: &str, clip: Clip) {
+        let scale = px_scale(font, size * self.scale);
+        let scaled = font.as_scaled(scale);
+        let clip = (
+            (self.origin.0 + clip.left * self.scale).floor() as i64,
+            (self.origin.1 + clip.top * self.scale).floor() as i64,
+            (self.origin.0 + clip.right * self.scale).ceil() as i64,
+            (self.origin.1 + clip.bottom * self.scale).ceil() as i64,
+        );
+        let mut pen = self.origin.0 + x * self.scale;
+        let line = (self.origin.1 + baseline * self.scale).round();
+        let mut previous: Option<GlyphId> = None;
+        for c in text.chars() {
+            let id = scaled.glyph_id(c);
+            if let Some(p) = previous {
+                pen += scaled.kern(p, id);
+            }
+            let glyph = id.with_scale_and_position(scale, point(pen, line));
+            if let Some(outline) = font.outline_glyph(glyph) {
+                let bounds = outline.px_bounds();
+                outline.draw(|gx, gy, coverage| {
+                    let px = bounds.min.x as i64 + gx as i64;
+                    let py = bounds.min.y as i64 + gy as i64;
+                    if px >= clip.0 && px < clip.2 && py >= clip.1 && py < clip.3 {
+                        self.darken(px, py, coverage);
+                    }
+                });
+            }
+            pen += scaled.h_advance(id);
+            previous = Some(id);
+        }
+    }
+
+    fn darken(&mut self, x: i64, y: i64, coverage: f32) {
+        if x < 0 || y < 0 || x >= self.bitmap.width as i64 || y >= self.bitmap.height as i64 {
+            return;
+        }
+        let pixel = &mut self.bitmap.pixels[(y as u32 * self.bitmap.width + x as u32) as usize];
+        *pixel = (*pixel as f32 * (1.0 - coverage.clamp(0.0, 1.0))) as u8;
+    }
+}
+
+/// ab_glyph scales by ascent-to-descent height; CSS font sizes are the em.
+fn px_scale(font: &FontRef<'static>, size: f32) -> PxScale {
+    let em = font.units_per_em().unwrap_or(1000.0);
+    PxScale::from(size * font.height_unscaled() / em)
+}
+
+/// Baseline of a text of `size` in a line box starting at `top`, `line_height`
+/// high: centred, as CSS places it.
+fn baseline_of(font: &FontRef<'static>, size: f32, top: f32, line_height: f32) -> f32 {
+    let scaled = font.as_scaled(px_scale(font, size));
+    let content = scaled.ascent() - scaled.descent();
+    top + (line_height - content) / 2.0 + scaled.ascent()
+}
+
+fn width_of(font: &FontRef<'static>, size: f32, text: &str) -> f32 {
+    let scaled = font.as_scaled(px_scale(font, size));
+    let mut width = 0.0;
+    let mut previous: Option<GlyphId> = None;
+    for c in text.chars() {
+        let id = scaled.glyph_id(c);
+        if let Some(p) = previous {
+            width += scaled.kern(p, id);
+        }
+        width += scaled.h_advance(id);
+        previous = Some(id);
+    }
+    width
+}
+
+/// Greedy word wrap; a word wider than the line is broken where it must.
+fn wrap(font: &FontRef<'static>, size: f32, text: &str, max_width: f32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let candidate = if current.is_empty() { word.to_string() } else { format!("{current} {word}") };
+        if width_of(font, size, &candidate) <= max_width {
+            current = candidate;
+            continue;
+        }
+        if !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+        }
+        for c in word.chars() {
+            let mut longer = current.clone();
+            longer.push(c);
+            if !current.is_empty() && width_of(font, size, &longer) > max_width {
+                lines.push(std::mem::replace(&mut current, c.to_string()));
+            } else {
+                current = longer;
+            }
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn black(bitmap: &Bitmap) -> usize {
+        bitmap.pixels.iter().filter(|p| **p == 0).count()
+    }
+
+    #[test]
+    fn label_has_the_dymo_size_at_300_dpi() {
+        let bitmap = render(&LabelData::sample(), 57.0, 32.0, 300.0 / 25.4);
+        assert_eq!((bitmap.width, bitmap.height), (673, 378));
+        assert!(bitmap.pixels.iter().all(|p| *p == 0 || *p == 255));
+        assert!(black(&bitmap) > 5_000);
+    }
+
+    #[test]
+    fn nothing_is_drawn_in_the_margins() {
+        let bitmap = render(&LabelData::sample(), 57.0, 32.0, 300.0 / 25.4);
+        // 2 mm of padding all around, less a dot of rounding.
+        let margin = (2.0 * 300.0 / 25.4) as u32 - 1;
+        for y in 0..bitmap.height {
+            for x in 0..bitmap.width {
+                let inside = x >= margin && x < bitmap.width - margin && y >= margin && y < bitmap.height - margin;
+                assert!(inside || bitmap.pixels[(y * bitmap.width + x) as usize] == 255, "ink at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn ean13_modules_are_whole_dots() {
+        let data = LabelData { barcode: Some("5412345678908".into()), ..LabelData::default() };
+        let bitmap = render(&data, 57.0, 32.0, 300.0 / 25.4);
+        // A row across the bars: every run of black or white is a multiple of
+        // the module width (5 dots at 300 dpi).
+        let y = (4.0 * 300.0 / 25.4) as u32;
+        let row = &bitmap.pixels[(y * bitmap.width) as usize..((y + 1) * bitmap.width) as usize];
+        let first = row.iter().position(|p| *p == 0).unwrap();
+        let last = row.iter().rposition(|p| *p == 0).unwrap();
+        assert_eq!(last + 1 - first, 95 * 5);
+        let mut run = 1;
+        for pair in row[first..=last].windows(2) {
+            if pair[0] == pair[1] {
+                run += 1;
+            } else {
+                assert_eq!(run % 5, 0);
+                run = 1;
+            }
+        }
+    }
+
+    #[test]
+    fn long_names_wrap() {
+        let font = FontRef::try_from_slice(REGULAR).unwrap();
+        let lines = wrap(&font, FONT, "Veilleuse musicale lapin en coton bio avec boîte à musique", 190.0);
+        assert!(lines.len() >= 2);
+        assert!(lines.iter().all(|l| width_of(&font, FONT, l) <= 190.0));
+        let lines = wrap(&font, FONT, "Supercalifragilisticexpialidociousxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 190.0);
+        assert!(lines.len() >= 2);
+    }
+
+    #[test]
+    fn other_sizes_keep_the_proportions() {
+        let bitmap = render(&LabelData::sample(), 89.0, 36.0, 300.0 / 25.4);
+        assert_eq!((bitmap.width, bitmap.height), (1051, 425));
+        assert!(black(&bitmap) > 5_000);
+    }
+
+    #[test]
+    fn rotation_swaps_the_sides() {
+        let bitmap = render(&LabelData::sample(), 57.0, 32.0, 8.0);
+        let turned = bitmap.rotated();
+        assert_eq!((turned.width, turned.height), (bitmap.height, bitmap.width));
+        assert_eq!(black(&turned), black(&bitmap));
+    }
+}

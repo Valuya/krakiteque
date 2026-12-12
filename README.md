@@ -1,0 +1,151 @@
+# Label Station
+
+Scan a product, its label comes out of the label printer. Nothing to click.
+
+- The window waits for a barcode scanner (it types like a keyboard and ends with
+  Enter). The scanned code is looked up in Odoo, by barcode, else by internal
+  reference.
+- The label is printed straight away on the chosen printer, on the paper size
+  that printer is set up for: no print dialog, no PDF to open.
+- The label is Odoo's own Dymo product label (57 × 32 mm, Dymo 11354): barcode
+  and digits, product name, internal reference, price with small cents. It is
+  drawn by the application, so a label takes a fraction of a second.
+- Printer and number of labels per scan are remembered. The last labels are
+  listed, each with a button to print it again. An unknown code shows in red
+  and beeps.
+- One program, Windows and Linux, in French or English after the system.
+
+![The window after a scan](docs/window.png)
+
+## Install
+
+### Ubuntu
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Valuya/label-station/main/install/install.sh | sh
+```
+
+This puts `label-station` in `~/.local/bin` and adds "Product labels" to the
+applications menu. Running it again updates. From a checkout,
+`install/install.sh --local` builds and installs that code instead (needs
+[Rust](https://rustup.rs)).
+
+### Windows
+
+In PowerShell (no administrator rights needed):
+
+```powershell
+irm https://raw.githubusercontent.com/Valuya/label-station/main/install/install.ps1 | iex
+```
+
+This downloads the program into `%LOCALAPPDATA%\Programs\LabelStation`, adds an
+"Etiquettes produits" shortcut on the desktop and in the Start menu, and starts
+it. Running it again updates. It is one line to paste, so it can be done over
+any remote session, or dictated.
+
+Alternatively, download `label-station-windows-x86_64.exe` from the
+[latest release](https://github.com/Valuya/label-station/releases/latest) and
+run it from anywhere: it is a single file with nothing to install. Windows may
+warn about an unknown publisher (the program is not signed): "More info" → "Run
+anyway".
+
+> While the repository is private, the two one-liners cannot download anything.
+> Use `gh release download --repo Valuya/label-station` instead, or send the
+> `.exe` over.
+
+## Set up
+
+1. **The printer.** Install it as usual and make the label size its default
+   paper: on Windows, *Printers & scanners → the printer → Printing
+   preferences* (for a Dymo LabelWriter: "11354 Multi-Purpose", 57 mm × 32 mm);
+   on Ubuntu, the printer's default media in *Settings → Printers*. Label
+   Station prints on whatever is set there.
+2. **Odoo.** Open *Settings* in the window and fill in:
+   - *Odoo address*, e.g. `https://www.example.com`;
+   - *API key*: in Odoo, *My profile → Account security → New API key*. The
+     user only needs to read products;
+   - *Language of the names*, e.g. `fr_BE`, if labels should not be in the
+     language of the key's user;
+   - *Database* only when the server hosts several.
+
+   *Save and test* answers with the number of products it can see.
+3. **Pick the printer** in the list (a printer whose name looks like a label
+   printer is preselected) and *Print a test label*.
+
+Then scan. Keep the window in front: the scan field takes the keyboard whenever
+nothing else is being typed in.
+
+The settings live in a `config.toml` whose path is shown under *Settings* (and
+by `label-station --config`); it holds the API key, so it is readable by its
+owner only. Things the window does not show can be changed there:
+
+```toml
+printer = "DYMO LabelWriter 450"
+copies = 1
+
+[odoo]
+url = "https://www.example.com"
+database = ""
+api_key = "…"
+lang = "fr_BE"
+
+[label]
+width_mm = 57.0          # another size keeps the same design, scaled
+height_mm = 32.0
+dpi = 300                # Linux only; Windows uses the printer's resolution
+decimal_separator = ","
+```
+
+## How it prints
+
+- **Windows**: through the Windows spooler (GDI), at the printer's own
+  resolution, on the paper of its printing preferences. If the driver holds the
+  label the other way round, the label is turned; if the printable area is a bit
+  smaller than the label, it is shrunk to fit, never enlarged.
+- **Linux**: a PDF of exactly the label's size goes to CUPS (`lp -o
+  fit-to-page`), which prints it on the printer's default media.
+
+Barcodes follow Odoo: EAN-13 / EAN-8 when the check digit is right, Code 128
+otherwise. Each bar is a whole number of printer dots wide, so the edges stay
+sharp. A product without barcode gets a label without one.
+
+The price is the product's sales price (`lst_price`), as on Odoo's label
+printed without a pricelist.
+
+## Command line
+
+```
+label-station                      open the window
+label-station --printers           list the printers
+label-station --sample FILE.png    draw the test label into a picture
+label-station --print-sample       print the test label
+label-station --render CODE FILE.png
+                                   draw the label of a product, without printing
+label-station --print CODE         print the label of a product
+label-station --config             show where the settings are kept
+label-station --version
+```
+
+`--sample` and `--render` also take a `.pdf` name on Linux: the very document
+handed to CUPS. On Windows the release build has no console: these print
+nothing there, but still do their work.
+
+For trials: `LABEL_STATION_DRY_RUN=1` does everything but send the label to the
+printer; `LABEL_STATION_LANG=fr` or `en` forces the language;
+`LABEL_STATION_CONFIG=path` uses another settings file.
+
+## Develop
+
+```sh
+cargo test
+cargo run
+cargo check --target x86_64-pc-windows-msvc   # the Windows code, from Linux
+```
+
+`src/label.rs` draws the label, `src/printer/` holds the two ways to print,
+`src/odoo.rs` talks to Odoo's JSON-2 API, `src/app.rs` is the window.
+
+To release: bump `version` in `Cargo.toml`, tag `vX.Y.Z` and push the tag. The
+*Build* workflow publishes the Windows and Linux binaries the installers fetch.
+
+The labels are set in [Lato](assets/fonts/OFL.txt) (SIL Open Font License).
