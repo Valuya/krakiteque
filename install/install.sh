@@ -8,7 +8,8 @@ repo="Valuya/krakiteque"
 asset="krakiteque-linux-x86_64"
 bin="$HOME/.local/bin"
 apps="$HOME/.local/share/applications"
-mkdir -p "$bin" "$apps"
+icons="$HOME/.local/share/icons/hicolor/256x256/apps"
+mkdir -p "$bin" "$apps" "$icons"
 
 if [ "${1:-}" = "--local" ]; then
     cargo build --release --locked
@@ -23,6 +24,10 @@ else
     chmod 755 "$bin/krakiteque"
 fi
 
+# Versions before 0.7.1 have no icon to give: the menu then shows none.
+"$bin/krakiteque" --icon "$icons/krakiteque.png" 2>/dev/null || true
+gtk-update-icon-cache -q "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
+
 cat > "$apps/krakiteque.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
@@ -32,7 +37,7 @@ GenericName[fr]=Étiquettes produits
 Comment=Scan a product, print its label
 Comment[fr]=Scanner un produit, imprimer son étiquette
 Exec=$bin/krakiteque
-Icon=printer
+Icon=krakiteque
 Terminal=false
 Categories=Office;
 StartupWMClass=krakiteque

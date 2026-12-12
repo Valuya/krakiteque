@@ -1,6 +1,6 @@
 [package]
 name = "krakiteque"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 description = "Scan a product barcode, print its label straight to the label printer (Odoo products)"
 repository = "https://github.com/Valuya/krakiteque"
@@ -36,6 +36,11 @@ windows-sys = { version = "0.61", features = [
 [build-dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.1.8"
+
+# The .exe's own icon, for Explorer and the shortcuts. Windows builds are
+# made on Windows (CI), so a host condition is enough.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1.34"
 
 [profile.release]
 opt-level = 2

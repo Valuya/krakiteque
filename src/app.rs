@@ -1125,6 +1125,16 @@ fn describe(data: &LabelData) -> String {
     }
 }
 
+/// The window's icon: the taskbar's and the title bar's.
+fn window_icon() -> egui::IconData {
+    let decoder = png::Decoder::new(std::io::Cursor::new(crate::ICON));
+    let mut reader = decoder.read_info().expect("the embedded icon");
+    let mut rgba = vec![0; reader.output_buffer_size().expect("the icon's size")];
+    let info = reader.next_frame(&mut rgba).expect("the embedded icon");
+    rgba.truncate(info.buffer_size());
+    egui::IconData { rgba, width: info.width, height: info.height }
+}
+
 pub fn run() -> anyhow::Result<()> {
     let (cfg, problem) = match Config::load() {
         Ok(cfg) => (cfg, None),
@@ -1135,7 +1145,8 @@ pub fn run() -> anyhow::Result<()> {
             .with_title("Krakiteque")
             .with_app_id("krakiteque")
             .with_inner_size([660.0, 800.0])
-            .with_min_inner_size([480.0, 420.0]),
+            .with_min_inner_size([480.0, 420.0])
+            .with_icon(std::sync::Arc::new(window_icon())),
         ..Default::default()
     };
     eframe::run_native("krakiteque", options, Box::new(move |cc| Ok(Box::new(App::new(cc, cfg, problem)))))

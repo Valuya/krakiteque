@@ -5,6 +5,20 @@
 use std::fmt::Write;
 use std::path::Path;
 
+/// The icon in the .exe, which Explorer and the shortcuts show.
+#[cfg(windows)]
+fn windows_icon() {
+    println!("cargo:rerun-if-changed=assets/icon/krakiteque.ico");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let mut resource = winresource::WindowsResource::new();
+        resource.set_icon("assets/icon/krakiteque.ico");
+        resource.compile().expect("the .exe's icon");
+    }
+}
+
+#[cfg(not(windows))]
+fn windows_icon() {}
+
 #[derive(serde::Deserialize)]
 struct List {
     #[serde(default)]
@@ -19,6 +33,7 @@ struct Drawing {
 }
 
 fn main() {
+    windows_icon();
     println!("cargo:rerun-if-changed=assets/fun");
     println!("cargo:rerun-if-env-changed=KRAKITEQUE_FUN_DIR");
     let dir = match std::env::var_os("KRAKITEQUE_FUN_DIR") {

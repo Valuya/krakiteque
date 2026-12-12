@@ -24,6 +24,9 @@ use std::process::ExitCode;
 use anyhow::bail;
 
 use config::Config;
+
+/// The application's icon (assets/icon/krakiteque.svg, drawn at 256 px).
+pub const ICON: &[u8] = include_bytes!("../assets/icon/krakiteque.png");
 use label::LabelData;
 use station::Lookup;
 
@@ -36,6 +39,7 @@ krakiteque --render CODE FILE.png
                                    draw the label of a product, without printing
 krakiteque --print CODE         print the label of a product
 krakiteque --config             show where the settings are kept
+krakiteque --icon FILE.png      write the application's icon (for menus)
 krakiteque --version";
 
 fn main() -> ExitCode {
@@ -55,6 +59,10 @@ fn run(args: &[&str]) -> anyhow::Result<()> {
         [] => app::run(),
         ["--version"] => {
             println!("krakiteque {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        ["--icon", file] => {
+            std::fs::write(file, ICON)?;
             Ok(())
         }
         ["--config"] => {
