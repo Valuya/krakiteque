@@ -61,6 +61,19 @@ pub fn is_label_printer(name: &str) -> bool {
         .any(|hint| name.contains(hint))
 }
 
+static REPORT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// What the last print asked of the driver: paper, page, orientation.
+pub fn last_report() -> String {
+    REPORT.lock().map(|r| r.clone()).unwrap_or_default()
+}
+
+fn report(text: String) {
+    if let Ok(mut r) = REPORT.lock() {
+        *r = text;
+    }
+}
+
 /// Prints `copies` labels of `data` on `printer`.
 pub fn print(printer: &str, art: &dyn Artwork, label: &LabelConfig, copies: u32) -> anyhow::Result<()> {
     anyhow::ensure!(!printer.trim().is_empty(), "{}", tr("no printer selected"));

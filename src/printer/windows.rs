@@ -150,7 +150,8 @@ impl Drop for Device {
 pub fn print(printer: &str, art: &dyn Artwork, label: &LabelConfig, copies: u32) -> anyhow::Result<()> {
     let name = wide(printer);
     // The printer's own settings, on the label's paper when its driver has it.
-    let settings = label_paper(printer, label).and_then(|(paper, _)| settings_with_paper(printer, paper));
+    let paper = label_paper(printer, label);
+    let settings = paper.as_ref().and_then(|(id, _)| settings_with_paper(printer, *id));
     let devmode = settings.as_ref().map_or(null(), |s| s.as_ptr().cast::<DEVMODEW>());
     let device = Device(unsafe { CreateDCW(null(), name.as_ptr(), null(), devmode) });
     let hdc = device.0;
@@ -167,7 +168,22 @@ pub fn print(printer: &str, art: &dyn Artwork, label: &LabelConfig, copies: u32)
 
     // Drivers disagree on which side of a label is its width: turn the label
     // when the page is the other way round.
-    let turned = (page_w_mm >= page_h_mm) != (label.width_mm >= label.height_mm);
+    let turned = ((page_w_mm >= page_h_mm) != (label.width_mm >= label.height_mm)) != label.turn;
+    let orientation = settings.as_ref().map(|s| unsafe { (*s.as_ptr().cast::<DEVMODEW>()).Anonymous1.Anonymous1.dmOrientation });
+    super::report(format!(
+        "{}: {}; page {:.1} × {:.1} mm, {:.0} dpi; orientation {}; {}",
+        tr("paper"),
+        paper.as_ref().map_or_else(|| tr("printer's default").to_string(), |(id, name)| format!("{name} (#{id})")),
+        page_w_mm,
+        page_h_mm,
+        dpi_x,
+        match orientation {
+            Some(1) => "portrait",
+            Some(2) => "landscape",
+            _ => "?",
+        },
+        if turned { tr("label turned") } else { tr("label not turned") },
+    ));
     let (across_mm, along_mm) = if turned { (page_h_mm, page_w_mm) } else { (page_w_mm, page_h_mm) };
     // Never enlarge; shrink to the printable area when it is smaller.
     let fit = (across_mm / label.width_mm).min(along_mm / label.height_mm).min(1.0);

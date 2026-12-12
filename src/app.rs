@@ -54,7 +54,8 @@ enum Event {
     Found(LabelData),
     Printed(LabelData, u32),
     PrintFailed(LabelData, String),
-    TestPrinted(String),
+    /// The printer, and what was asked of its driver.
+    TestPrinted(String, String),
     Checked(Result<u64, String>),
     Problem(String),
     FunPrinted,
@@ -69,7 +70,7 @@ enum Outcome {
     Ready,
     Printed(u32),
     PrintFailed(String),
-    TestPrinted(String),
+    TestPrinted(String, String),
     Failed(String),
 }
 
@@ -85,6 +86,7 @@ struct Settings {
     odoo: OdooConfig,
     width_mm: f32,
     height_mm: f32,
+    turn: bool,
     check: Check,
 }
 
@@ -172,7 +174,7 @@ fn handle(job: Job, cfg: &Config, client: &mut Client) -> Event {
         },
         Job::Print(data) => print_label(data, cfg),
         Job::TestPrint => match printer::print(&cfg.printer, &LabelData::sample(), &cfg.label, 1) {
-            Ok(()) => Event::TestPrinted(cfg.printer.clone()),
+            Ok(()) => Event::TestPrinted(cfg.printer.clone(), printer::last_report()),
             Err(e) => Event::Problem(format!("{e:#}")),
         },
         Job::Check => Event::Checked(client.check().map_err(|e| format!("{e:#}"))),
@@ -332,9 +334,9 @@ impl App {
                 self.show(ctx, data);
                 self.outcome = Outcome::PrintFailed(message);
             }
-            Event::TestPrinted(printer) => {
+            Event::TestPrinted(printer, report) => {
                 self.show(ctx, LabelData::sample());
-                self.outcome = Outcome::TestPrinted(printer);
+                self.outcome = Outcome::TestPrinted(printer, report);
             }
             Event::Problem(message) => {
                 printer::alert();
@@ -618,7 +620,7 @@ impl App {
     fn result_card(&mut self, ui: &mut egui::Ui) {
         let mut action = None;
         let (fill, stroke) = match self.outcome {
-            Outcome::Printed(_) | Outcome::TestPrinted(_) => (OLIVE_BG, OLIVE),
+            Outcome::Printed(_) | Outcome::TestPrinted(..) => (OLIVE_BG, OLIVE),
             Outcome::Ready => (CARD, NAVY),
             Outcome::PrintFailed(_) | Outcome::Failed(_) => (RED_BG, RED),
             Outcome::Idle => (CARD, LINE),
@@ -652,9 +654,12 @@ impl App {
                 Outcome::Printed(copies) => {
                     ui.label(bold(&format!("✔  {} — {}", tr("Printed"), labels(*copies)), 18.0).color(OLIVE));
                 }
-                Outcome::TestPrinted(printer) => {
+                Outcome::TestPrinted(printer, report) => {
                     let text = format!("✔  {} {}", tr("Test label printed on"), display(printer));
                     ui.label(bold(&text, 18.0).color(OLIVE));
+                    // What the driver was asked: what to look at when the
+                    // label comes out wrong.
+                    ui.add(Label::new(RichText::new(report).size(12.0).color(MUTED)).wrap());
                 }
                 Outcome::Ready => {
                     ui.horizontal(|ui| {
@@ -802,6 +807,9 @@ impl App {
                     (settings.width_mm, settings.height_mm) = (standard.width_mm, standard.height_mm);
                 }
             });
+            ui.checkbox(&mut settings.turn, tr("Turn the label a quarter turn")).on_hover_text(tr(
+                "When the label comes out sideways and cut off: some drivers feed it the other way round.",
+            ));
 
             ui.add_space(16.0);
             section(ui, tr("Printer"));
@@ -826,6 +834,7 @@ impl App {
         tried.odoo = settings.odoo.clone();
         tried.label.width_mm = settings.width_mm;
         tried.label.height_mm = settings.height_mm;
+        tried.label.turn = settings.turn;
         if check {
             settings.check = Check::Running;
         }
@@ -874,7 +883,13 @@ impl App {
 
 impl Settings {
     fn of(cfg: &Config) -> Settings {
-        Settings { odoo: cfg.odoo.clone(), width_mm: cfg.label.width_mm, height_mm: cfg.label.height_mm, check: Check::NotRun }
+        Settings {
+            odoo: cfg.odoo.clone(),
+            width_mm: cfg.label.width_mm,
+            height_mm: cfg.label.height_mm,
+            turn: cfg.label.turn,
+            check: Check::NotRun,
+        }
     }
 }
 

@@ -42,6 +42,16 @@ const FRENCH: &[(&str, &str)] = &[
     ("Several products have the reference", "Plusieurs produits ont la référence"),
     ("Last labels", "Dernières étiquettes"),
     ("Print again", "Réimprimer"),
+    // Orientation
+    ("Turn the label a quarter turn", "Tourner l'étiquette d'un quart de tour"),
+    (
+        "When the label comes out sideways and cut off: some drivers feed it the other way round.",
+        "Si l'étiquette sort de travers et coupée : certains pilotes la font avancer dans l'autre sens.",
+    ),
+    ("paper", "papier"),
+    ("printer's default", "celui de l'imprimante"),
+    ("label turned", "étiquette tournée"),
+    ("label not turned", "étiquette non tournée"),
     // Fun labels
     ("Fun label", "Étiquette rigolote"),
     ("Pick your drawing!", "Choisis ton dessin !"),

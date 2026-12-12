@@ -65,7 +65,11 @@ pub fn paper(printer: &str, label: &LabelConfig) -> Paper {
 pub fn print(printer: &str, art: &dyn Artwork, label: &LabelConfig, copies: u32) -> anyhow::Result<()> {
     static JOBS: AtomicU32 = AtomicU32::new(0);
     let bitmap = art.render(label.width_mm, label.height_mm, label.dpi as f32 / 25.4);
-    let document = pdf::single_page(&bitmap, label.width_mm, label.height_mm);
+    let document = if label.turn {
+        pdf::single_page(&bitmap.rotated(), label.height_mm, label.width_mm)
+    } else {
+        pdf::single_page(&bitmap, label.width_mm, label.height_mm)
+    };
     let path = std::env::temp_dir()
         .join(format!("krakiteque-{}-{}.pdf", std::process::id(), JOBS.fetch_add(1, Ordering::Relaxed)));
     std::fs::write(&path, document).with_context(|| format!("{}", path.display()))?;
@@ -81,6 +85,7 @@ pub fn print(printer: &str, art: &dyn Artwork, label: &LabelConfig, copies: u32)
         }
         Paper::Default => {}
     }
+    super::report(format!("CUPS, {}", lp.get_args().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ")));
     let output = lp.arg("--").arg(&path).output();
     // lp has copied the file into the spool by the time it returns.
     let _ = std::fs::remove_file(&path);

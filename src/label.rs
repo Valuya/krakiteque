@@ -137,7 +137,6 @@ impl Bitmap {
     }
 
     /// The picture turned a quarter turn clockwise.
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn rotated(&self) -> Bitmap {
         let mut out = Bitmap::new(self.height, self.width);
         for y in 0..self.height {
