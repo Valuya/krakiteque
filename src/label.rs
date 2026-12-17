@@ -134,7 +134,7 @@ impl LabelData {
     /// A label that needs no Odoo, for print tests.
     pub fn sample() -> LabelData {
         LabelData {
-            name: "Krakiteque — test label / étiquette de test".into(),
+            name: "Krakiteque — test label / étiquette de test / testetiket".into(),
             barcode: Some("5412345678908".into()),
             default_code: Some("TEST-001".into()),
             price: Some(Price {

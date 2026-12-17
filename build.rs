@@ -30,6 +30,8 @@ struct Drawing {
     file: String,
     name_fr: String,
     name_en: String,
+    #[serde(default)]
+    name_nl: String,
 }
 
 fn main() {
@@ -53,9 +55,10 @@ fn main() {
         println!("cargo:rerun-if-changed={}", file.display());
         writeln!(
             code,
-            "    Drawing {{ name_fr: {:?}, name_en: {:?}, png: include_bytes!({:?}) }},",
+            "    Drawing {{ name_fr: {:?}, name_en: {:?}, name_nl: {:?}, png: include_bytes!({:?}) }},",
             d.name_fr,
             d.name_en,
+            if d.name_nl.is_empty() { &d.name_en } else { &d.name_nl },
             file.display().to_string()
         )
         .unwrap();

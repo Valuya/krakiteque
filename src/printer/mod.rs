@@ -16,8 +16,19 @@ use crate::config::LabelConfig;
 use crate::i18n::tr;
 use crate::label::Artwork;
 
+/// KRAKITEQUE_DRY_RUN: to try the application without a label printer at
+/// hand, or take its pictures. One pretend printer, which prints nothing.
+fn dry_run() -> bool {
+    std::env::var_os("KRAKITEQUE_DRY_RUN").is_some()
+}
+
+const DRY_PRINTER: &str = "DYMO LabelWriter 550";
+
 /// Names of the installed printers.
 pub fn list() -> Vec<String> {
+    if dry_run() {
+        return vec![DRY_PRINTER.to_string()];
+    }
     let mut printers = system::list();
     printers.sort_by_key(|p| p.to_lowercase());
     printers
@@ -51,6 +62,9 @@ pub fn papers(printer: &str) -> Vec<(String, (f32, f32))> {
     if printer.trim().is_empty() {
         return Vec::new();
     }
+    if dry_run() {
+        return vec![("w162h90".to_string(), (57.0, 32.0))];
+    }
     system::papers(printer)
 }
 
@@ -64,6 +78,9 @@ fn is_label(size: (f32, f32)) -> bool {
 pub fn paper(printer: &str, label: &LabelConfig) -> Paper {
     if printer.trim().is_empty() {
         return Paper::Default;
+    }
+    if dry_run() {
+        return Paper::Label("w162h90".to_string());
     }
     system::paper(printer, label)
 }
@@ -92,8 +109,7 @@ fn report(text: String) {
 /// Prints `copies` labels of `data` on `printer`.
 pub fn print(printer: &str, art: &dyn Artwork, label: &LabelConfig, copies: u32) -> anyhow::Result<()> {
     anyhow::ensure!(!printer.trim().is_empty(), "{}", tr("no printer selected"));
-    // To try the application without a label printer at hand.
-    if std::env::var_os("KRAKITEQUE_DRY_RUN").is_some() {
+    if dry_run() {
         return Ok(());
     }
     system::print(printer, art, label, copies.max(1))

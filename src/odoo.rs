@@ -443,13 +443,17 @@ impl Client {
     /// Each adjustment has its own reference ("Krakiteque" and a few
     /// letters), so that its stock move can be found again: what it added is
     /// read on it, and when Odoo does not answer, whether it was made.
-    pub fn adjust(&mut self, product_id: i64, delta: f64) -> Result<(f64, f64), AdjustError> {
+    ///
+    /// `from_zero`: a negative stock counts as 0, so that adding new goods
+    /// to −3 gives what was added, not less.
+    pub fn adjust(&mut self, product_id: i64, delta: f64, from_zero: bool) -> Result<(f64, f64), AdjustError> {
         let location = self.location().map_err(AdjustError::NotApplied)?;
         let before = self.on_hand(product_id).map_err(AdjustError::NotApplied)?;
         let reference = reference();
         let inventory = json!({ "inventory_mode": true, "inventory_name": reference });
         for _ in 0..3 {
             let here = self.quantity_at(product_id, location).map_err(AdjustError::NotApplied)?;
+            let delta = if from_zero && here < 0.0 { delta - here } else { delta };
             // The quant counted as `here + delta`, its difference `delta`:
             // Odoo keeps both, written together.
             let created = self.call(

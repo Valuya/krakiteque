@@ -57,6 +57,8 @@ const JOURNAL_SPANS: &[(Option<i64>, &str)] = &[
 const JOURNAL_PAGE: usize = 10;
 /// Resolution of the on-screen preview, in pixels per millimetre.
 const PREVIEW_PX_PER_MM: f32 = 12.0;
+/// Width of the label shown after a scan: fixed, whatever the window's.
+const PREVIEW_WIDTH: f32 = 400.0;
 
 enum Job {
     /// `add`: add the labels' count to the stock.
@@ -247,6 +249,8 @@ struct App {
     journal_page: usize,
     /// The product the journal was opened for: shown, unfolded, marked.
     journal_focus: Option<i64>,
+    /// Also list the products whose scans changed nothing.
+    journal_scans: bool,
     /// Go to the focused product's page, once.
     journal_jump: bool,
     /// The search dialog, while it is open.
@@ -311,7 +315,8 @@ fn handle(job: Job, cfg: &Config, client: &mut Client) -> Vec<Event> {
             entry.error = None;
             entry.pending = None;
             entry.settles = sources.clone();
-            match client.adjust(entry.product_id, delta) {
+            // Adding is adding goods: from 0 when the stock is negative.
+            match client.adjust(entry.product_id, delta, delta > 0.0) {
                 Ok((before, added)) => {
                     entry.before = Some(before);
                     entry.added = added;
@@ -380,7 +385,7 @@ fn scanned(client: &mut Client, data: &LabelData, item: &Item, code: &str, count
         odoo: Client::identity(client.config()),
     };
     if add && item.on_hand.is_some() {
-        match client.adjust(item.product_id, count) {
+        match client.adjust(item.product_id, count, true) {
             Ok((before, added)) => {
                 entry.before = Some(before);
                 entry.added = added;
@@ -443,6 +448,7 @@ impl App {
             journal_page: 0,
             journal_focus: None,
             journal_jump: false,
+            journal_scans: false,
             search: None,
             categories: None,
             unknown: None,
@@ -949,7 +955,8 @@ impl App {
     /// Scanners type like a keyboard: when the window is not in front, scans
     /// go to another window. Say so where it cannot be missed.
     fn focus_warning(&self, ui: &mut egui::Ui) {
-        if ui.input(|i| i.viewport().focused) != Some(false) {
+        // A snapshot's window never has the keyboard: no point saying so.
+        if ui.input(|i| i.viewport().focused) != Some(false) || self.snapshot.is_some() {
             return;
         }
         Frame::new()
@@ -1161,16 +1168,24 @@ impl App {
             if let Some((data, texture)) = &self.shown {
                 ui.add_space(10.0);
                 ui.vertical_centered(|ui| {
-                    let width = ui.available_width().min(400.0);
-                    let size = texture.size_vec2() * (width / texture.size_vec2().x);
-                    Frame::new()
-                        .fill(Color32::WHITE)
-                        .stroke(Stroke::new(1.0, LINE))
-                        .corner_radius(6)
-                        .shadow(Shadow { offset: [0, 3], blur: 12, spread: 0, color: Color32::from_black_alpha(28) })
-                        .show(ui, |ui| {
-                            ui.add(egui::Image::from_texture(texture).fit_to_exact_size(size).corner_radius(6));
-                        });
+                    let size = texture.size_vec2() * (PREVIEW_WIDTH / texture.size_vec2().x);
+                    // The white card is the label itself: it keeps its size
+                    // when the window is resized.
+                    ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
+                        Frame::new()
+                            .fill(Color32::WHITE)
+                            .stroke(Stroke::new(1.0, LINE))
+                            .corner_radius(6)
+                            .shadow(Shadow {
+                                offset: [0, 3],
+                                blur: 12,
+                                spread: 0,
+                                color: Color32::from_black_alpha(28),
+                            })
+                            .show(ui, |ui| {
+                                ui.add(egui::Image::from_texture(texture).fit_to_exact_size(size).corner_radius(6));
+                            });
+                    });
                     ui.add_space(6.0);
                     ui.label(RichText::new(describe(data)).color(INK));
                     let line = self.current.and_then(|i| self.journal.get(i)).filter(|e| e.name == data.name);
@@ -1293,9 +1308,7 @@ impl App {
                         close = primary(ui, tr("Close")).clicked()
                     });
                 });
-                ui.label(
-                    RichText::new(tr("Every scan and what it did to the stock in Odoo, newest first.")).color(MUTED),
-                );
+                ui.label(RichText::new(tr("What the scans changed in the stock in Odoo, newest first.")).color(MUTED));
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(tr("Since:")).color(MUTED));
                     for (hours, text) in JOURNAL_SPANS {
@@ -1313,7 +1326,18 @@ impl App {
                         }
                     }
                 });
-                let groups = journal::groups(&self.journal, self.since(), &Client::identity(&self.cfg.odoo));
+                let mut groups = journal::groups(&self.journal, self.since(), &Client::identity(&self.cfg.odoo));
+                // By default, the stock's changes only; scans that changed
+                // nothing are one click away (the product it was opened for
+                // always shows).
+                let quiet = groups.iter().filter(|g| !g.changed).count();
+                if quiet > 0 {
+                    let text = format!("{} ({quiet})", tr("Also show the scans that changed nothing"));
+                    ui.checkbox(&mut self.journal_scans, RichText::new(text).color(INK));
+                }
+                if !self.journal_scans {
+                    groups.retain(|g| g.changed || Some(g.product_id) == self.journal_focus);
+                }
                 if let Some(problem) = &self.stock_problem {
                     ui.label(RichText::new(format!("✖  {problem}")).color(RED));
                 }
@@ -1379,7 +1403,7 @@ impl App {
                                     });
                                 });
                                 // Each scan of the product, on demand.
-                                let title = format!("{} : {}", tr("Detail"), scans(group.scans(&self.journal)));
+                                let title = format!("{} {}", tr("Detail:"), scans(group.scans(&self.journal)));
                                 egui::CollapsingHeader::new(RichText::new(title).color(MUTED).size(13.0))
                                     .id_salt(("journal", group.product_id))
                                     .default_open(focused)
@@ -1927,7 +1951,8 @@ pub fn run() -> anyhow::Result<()> {
             .with_title("Krakiteque")
             .with_app_id("krakiteque")
             .with_inner_size([660.0, 800.0])
-            .with_min_inner_size([480.0, 420.0])
+            // Wide enough for the label's fixed width.
+            .with_min_inner_size([520.0, 420.0])
             .with_icon(std::sync::Arc::new(window_icon())),
         ..Default::default()
     };

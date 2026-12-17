@@ -185,6 +185,9 @@ in Odoo, as a sum, with the one button that does the opposite:
 The *Add to the stock at each scan* box, for new goods, makes every scan add
 as many items as labels per scan. It is unticked at each start, on purpose.
 
+Adding starts from 0 when the stock is negative: −3, plus 2 new items, gives 2
+(*0 + 2 = 2 (was −3)*); undoing it puts −3 back.
+
 Each change is an inventory adjustment in the first warehouse's stock
 location: one stock move, visible in Odoo's moves history, whose reference is
 *Krakiteque* and six letters of its own. Odoo makes the move itself, and
@@ -196,8 +199,9 @@ Inventory user right. Products whose
 stock Odoo does not track show *stock not tracked* and have no button.
 
 *☰ Stock journal* lists, over a period picked with buttons (1 h, 8 h by
-default, 24 h, 7 days, 30 days, all), each product scanned with what the
-period did to its stock: scanning A, B, then A again shows A with both
+default, 24 h, 7 days, 30 days, all), each product whose stock the period
+changed, with what it did (one click also shows the scans that changed
+nothing): scanning A, B, then A again shows A with both
 scans added up. One button per product undoes what the period added, or adds
 what it scanned when it added nothing; *Detail* unfolds each scan. Ten
 products a page. The journal is kept next to the settings
