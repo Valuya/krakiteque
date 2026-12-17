@@ -52,3 +52,16 @@ jobs:
           gh release upload "$GITHUB_REF_NAME" "${{ matrix.asset }}" --repo "$GITHUB_REPOSITORY" --clobber
         env:
           GH_TOKEN: ${{ github.token }}
+      - name: Build the Windows installer (.msi)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo install cargo-packager --locked --version 0.11.8
+          cargo packager --release --formats wix
+          cp target/packager/*.msi krakiteque-windows-x86_64.msi
+      - name: Upload the installer to the release
+        if: runner.os == 'Windows' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: gh release upload "$GITHUB_REF_NAME" krakiteque-windows-x86_64.msi --repo "$GITHUB_REPOSITORY" --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
