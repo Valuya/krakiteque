@@ -1,34 +1,26 @@
-# Krakiteque
+# Krakiteque — product labels from Odoo, in one scan
 
-Scan a product, its label comes out of the label printer. Nothing to click.
+A desktop GUI that prints price labels for shops running on Odoo. Scan a
+product: its label comes out of the label printer at once, with its barcode,
+name, reference and price from Odoo. For Windows and Linux, with Odoo 19 or
+later.
 
-- The window waits for a barcode scanner (it types like a keyboard and ends with
-  Enter). The scanned code is looked up in Odoo, by barcode (the product's own
-  or one of its extra ones), else by internal reference; else its words are
-  searched in the names, and the products found are listed to pick from (see
-  [Search](#search)).
-- The label is printed straight away on the chosen printer, on the paper size
-  that printer is set up for: no print dialog, no PDF to open.
-- The label is Odoo's own Dymo product label (57 × 32 mm, Dymo 11354): barcode
-  and digits, product name, internal reference, price with small cents. It is
-  drawn by the application, so a label takes a fraction of a second.
-- *Print automatically* (on by default): off, a scan shows the label first and
-  Enter or the *Print* button prints it.
-- Printer and number of labels per scan are remembered.
-- Each click on *Print* queues one more job: click five times, get five.
-- Settings: the roll's paper, picked in a sorted list where typing a number
-  finds it (it also sets the label's size); the shop's logo at the bottom left
-  of the label, as an option. The last labels are
-  listed, each with a button to print it again. An unknown code shows in red
-  and beeps.
-- The stock in Odoo shows after each scan; for new goods, an option adds it
-  too (see [Stock](#stock)), with a journal where each change can be undone.
-- A product without its code is found by name, brand, reference, category or
-  price, with its picture; a product without a barcode gets one of the shop's
-  own (see [Barcodes](#barcodes)).
-- One program, Windows and Linux, in French or English after the system.
+## Features
 
-![The window after a scan](docs/window.png)
+- **Scan → label**: printed at once, no dialog, on the roll's own paper.
+- **Stock**: shown on each scan, added for new goods, undone in one click.
+- **Stock journal**: every scan and change, by product, with undo.
+- **Search**: by name, brand, reference, category or price, with pictures.
+- **Barcodes**: one for products that have none, saved in Odoo.
+- **Fun labels**: children pick a drawing and add their name.
+
+## Screenshots
+
+| Scan, stock added | Stock journal |
+| --- | --- |
+| <img src="docs/screens/stock/1-ajout.png" width="400"> | <img src="docs/screens/stock/5-journal.png" width="400"> |
+| **Search by name** | **New barcode** |
+| <img src="docs/screens/search/1-plusieurs-resultats.png" width="400"> | <img src="docs/screens/search/5-nouveau-code-barres.png" width="400"> |
 
 ## Install
 
@@ -113,6 +105,34 @@ dpi = 300                # Linux only; Windows uses the printer's resolution
 decimal_separator = ","
 ```
 
+## Using it
+
+- The window waits for a barcode scanner (it types like a keyboard and ends with
+  Enter). The scanned code is looked up in Odoo, by barcode (the product's own
+  or one of its extra ones), else by internal reference; else its words are
+  searched in the names, and the products found are listed to pick from (see
+  [Search](#search)).
+- The label is printed straight away on the chosen printer, on the paper size
+  that printer is set up for: no print dialog, no PDF to open.
+- The label is Odoo's own Dymo product label (57 × 32 mm, Dymo 11354): barcode
+  and digits, product name, internal reference, price with small cents. It is
+  drawn by the application, so a label takes a fraction of a second.
+- *Print automatically* (on by default): off, a scan shows the label first and
+  Enter or the *Print* button prints it.
+- Printer and number of labels per scan are remembered.
+- Each click on *Print* queues one more job: click five times, get five.
+- Settings: the roll's paper, picked in a sorted list where typing a number
+  finds it (it also sets the label's size); the shop's logo at the bottom left
+  of the label, as an option. The last labels are
+  listed, each with a button to print it again. An unknown code shows in red
+  and beeps.
+- The stock in Odoo shows after each scan; for new goods, an option adds it
+  too (see [Stock](#stock)), with a journal where each change can be undone.
+- A product without its code is found by name, brand, reference, category or
+  price, with its picture; a product without a barcode gets one of the shop's
+  own (see [Barcodes](#barcodes)).
+- One program, Windows and Linux, in French or English after the system.
+
 ## How it prints
 
 - **Windows**: through the Windows spooler (GDI), at the printer's own
@@ -165,6 +185,9 @@ in Odoo, as a sum, with the one button that does the opposite:
 The *Add to the stock at each scan* box, for new goods, makes every scan add
 as many items as labels per scan. It is unticked at each start, on purpose.
 
+Adding starts from 0 when the stock is negative: −3, plus 2 new items, gives 2
+(*0 + 2 = 2 (was −3)*); undoing it puts −3 back.
+
 Each change is an inventory adjustment in the first warehouse's stock
 location: one stock move, visible in Odoo's moves history, whose reference is
 *Krakiteque* and six letters of its own. Odoo makes the move itself, and
@@ -176,8 +199,9 @@ Inventory user right. Products whose
 stock Odoo does not track show *stock not tracked* and have no button.
 
 *☰ Stock journal* lists, over a period picked with buttons (1 h, 8 h by
-default, 24 h, 7 days, 30 days, all), each product scanned with what the
-period did to its stock: scanning A, B, then A again shows A with both
+default, 24 h, 7 days, 30 days, all), each product whose stock the period
+changed, with what it did (one click also shows the scans that changed
+nothing): scanning A, B, then A again shows A with both
 scans added up. One button per product undoes what the period added, or adds
 what it scanned when it added nothing; *Detail* unfolds each scan. Ten
 products a page. The journal is kept next to the settings
