@@ -1,6 +1,8 @@
-# Krakiteque
+# Krakiteque — a desktop GUI for shops running on Odoo
 
-Scan a product, its label comes out of the label printer. Nothing to click.
+A Windows and Linux window for the shop counter, connected to your Odoo
+database: scan a product, its label comes out of the label printer. Nothing to
+click.
 
 - The window waits for a barcode scanner (it types like a keyboard and ends with
   Enter). The scanned code is looked up in Odoo, by barcode (the product's own
