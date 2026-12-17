@@ -57,6 +57,8 @@ const JOURNAL_SPANS: &[(Option<i64>, &str)] = &[
 const JOURNAL_PAGE: usize = 10;
 /// Resolution of the on-screen preview, in pixels per millimetre.
 const PREVIEW_PX_PER_MM: f32 = 12.0;
+/// Width of the label shown after a scan: fixed, whatever the window's.
+const PREVIEW_WIDTH: f32 = 400.0;
 
 enum Job {
     /// `add`: add the labels' count to the stock.
@@ -1163,16 +1165,24 @@ impl App {
             if let Some((data, texture)) = &self.shown {
                 ui.add_space(10.0);
                 ui.vertical_centered(|ui| {
-                    let width = ui.available_width().min(400.0);
-                    let size = texture.size_vec2() * (width / texture.size_vec2().x);
-                    Frame::new()
-                        .fill(Color32::WHITE)
-                        .stroke(Stroke::new(1.0, LINE))
-                        .corner_radius(6)
-                        .shadow(Shadow { offset: [0, 3], blur: 12, spread: 0, color: Color32::from_black_alpha(28) })
-                        .show(ui, |ui| {
-                            ui.add(egui::Image::from_texture(texture).fit_to_exact_size(size).corner_radius(6));
-                        });
+                    let size = texture.size_vec2() * (PREVIEW_WIDTH / texture.size_vec2().x);
+                    // The white card is the label itself: it keeps its size
+                    // when the window is resized.
+                    ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
+                        Frame::new()
+                            .fill(Color32::WHITE)
+                            .stroke(Stroke::new(1.0, LINE))
+                            .corner_radius(6)
+                            .shadow(Shadow {
+                                offset: [0, 3],
+                                blur: 12,
+                                spread: 0,
+                                color: Color32::from_black_alpha(28),
+                            })
+                            .show(ui, |ui| {
+                                ui.add(egui::Image::from_texture(texture).fit_to_exact_size(size).corner_radius(6));
+                            });
+                    });
                     ui.add_space(6.0);
                     ui.label(RichText::new(describe(data)).color(INK));
                     let line = self.current.and_then(|i| self.journal.get(i)).filter(|e| e.name == data.name);
@@ -1938,7 +1948,8 @@ pub fn run() -> anyhow::Result<()> {
             .with_title("Krakiteque")
             .with_app_id("krakiteque")
             .with_inner_size([660.0, 800.0])
-            .with_min_inner_size([480.0, 420.0])
+            // Wide enough for the label's fixed width.
+            .with_min_inner_size([520.0, 420.0])
             .with_icon(std::sync::Arc::new(window_icon())),
         ..Default::default()
     };
