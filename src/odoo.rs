@@ -107,6 +107,80 @@ pub struct Criteria {
     pub min_price: Option<f64>,
     pub max_price: Option<f64>,
     pub without_barcode: bool,
+    /// Added (`create_date`) from, and before: Odoo's UTC times.
+    pub added: (Option<String>, Option<String>),
+    /// Last changed (`write_date`) from, and before.
+    pub updated: (Option<String>, Option<String>),
+    pub stock: Stock,
+    /// Sold at the till (`available_in_pos`), or not.
+    pub pos: Option<bool>,
+    /// Published on the website (`is_published`), or not.
+    pub website: Option<bool>,
+    /// A supplier's name; `supplier_id` when it is one the dialog knows.
+    pub supplier: String,
+    pub supplier_id: Option<i64>,
+    pub archived: Archived,
+    pub order: Order,
+}
+
+/// Products by their stock on hand, among those Odoo tracks.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum Stock {
+    #[default]
+    Any,
+    /// Some left.
+    Some,
+    /// None left.
+    Out,
+    /// Less than none: more sold than counted.
+    Negative,
+}
+
+/// Products archived in Odoo, or not.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum Archived {
+    #[default]
+    No,
+    Only,
+    Too,
+}
+
+/// The order of the results.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum Order {
+    #[default]
+    Name,
+    Newest,
+    Updated,
+    Cheapest,
+    Dearest,
+}
+
+impl Order {
+    pub const ALL: [Order; 5] = [Order::Name, Order::Newest, Order::Updated, Order::Cheapest, Order::Dearest];
+
+    fn odoo(self) -> &'static str {
+        match self {
+            Order::Name => "name, id",
+            Order::Newest => "create_date desc, id desc",
+            Order::Updated => "write_date desc, id desc",
+            Order::Cheapest => "list_price, name, id",
+            Order::Dearest => "list_price desc, name, id",
+        }
+    }
+}
+
+/// The optional criteria this Odoo has the fields for.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Fields {
+    /// Stock is tracked (`is_storable`, `qty_available`).
+    pub stock: bool,
+    /// The point of sale (`available_in_pos`).
+    pub pos: bool,
+    /// The website shop (`is_published`).
+    pub website: bool,
+    /// Supplier prices (`seller_ids`).
+    pub suppliers: bool,
 }
 
 /// A page of search results, and how many products match in all.
@@ -116,9 +190,9 @@ pub struct Found {
     pub total: u64,
 }
 
-/// A brand products have, and how many product templates have it.
+/// A brand or a supplier products have, and how many of them.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Brand {
+pub struct Choice {
     pub id: i64,
     pub name: String,
     pub products: u64,
@@ -208,7 +282,7 @@ impl Client {
     /// its extra ones), else by internal reference.
     pub fn find(&mut self, code: &str) -> anyhow::Result<Vec<Product>> {
         for field in ["barcode", "product_uom_ids.barcode", "default_code"] {
-            let products = self.read_products(json!([[field, "=", code]]), 10)?;
+            let products = self.read_products(json!([[field, "=", code]]), 10, Order::Name, false)?;
             if !products.is_empty() {
                 return Ok(products);
             }
@@ -224,11 +298,13 @@ impl Client {
     pub fn search(&mut self, criteria: &Criteria, limit: usize) -> anyhow::Result<Found> {
         let brand = self.brand_field();
         let domain = domain(criteria, brand.as_deref());
-        let products = self.read_products(domain.clone(), limit)?;
+        let archived = criteria.archived != Archived::No;
+        let products = self.read_products(domain.clone(), limit, criteria.order, archived)?;
         let total = if products.len() < limit {
             products.len() as u64
         } else {
-            self.call("product.product", "search_count", json!({ "domain": domain }))?.as_u64().unwrap_or_default()
+            let args = json!({ "domain": domain, "context": { "active_test": !archived } });
+            self.call("product.product", "search_count", args)?.as_u64().unwrap_or_default()
         };
         Ok(Found { products, total })
     }
@@ -247,7 +323,13 @@ impl Client {
             .collect())
     }
 
-    fn read_products(&mut self, domain: Value, limit: usize) -> anyhow::Result<Vec<Product>> {
+    fn read_products(
+        &mut self,
+        domain: Value,
+        limit: usize,
+        order: Order,
+        archived: bool,
+    ) -> anyhow::Result<Vec<Product>> {
         let mut fields = vec![
             "display_name",
             "barcode",
@@ -268,13 +350,41 @@ impl Client {
                 "domain": domain,
                 "fields": fields,
                 "limit": limit,
-                "order": "name, id",
+                "order": order.odoo(),
                 // Like the label report: the name without "[reference]".
-                "context": { "display_default_code": false },
+                "context": { "display_default_code": false, "active_test": !archived },
             }),
         )?;
         let product = |row: &Value| product(row, brand.as_deref());
         Ok(found.as_array().map(|rows| rows.iter().map(product).collect()).unwrap_or_default())
+    }
+
+    /// The optional criteria this Odoo has the fields for.
+    pub fn fields(&self) -> anyhow::Result<Fields> {
+        let names = ["is_storable", "qty_available", "available_in_pos", "is_published", "seller_ids"];
+        let fields =
+            self.call("product.product", "fields_get", json!({ "allfields": names, "attributes": ["type"] }))?;
+        Ok(optional_fields(&fields))
+    }
+
+    /// The suppliers products have, the most used first.
+    pub fn suppliers(&self) -> anyhow::Result<Vec<Choice>> {
+        let groups = self.call(
+            "product.supplierinfo",
+            "formatted_read_group",
+            json!({ "domain": [], "groupby": ["partner_id"], "aggregates": ["__count"] }),
+        )?;
+        Ok(choices(&groups, "partner_id"))
+    }
+
+    /// The highest sale price of the products.
+    pub fn top_price(&self) -> anyhow::Result<f64> {
+        let rows = self.call(
+            "product.template",
+            "search_read",
+            json!({ "domain": [], "fields": ["list_price"], "order": "list_price desc", "limit": 1 }),
+        )?;
+        Ok(rows[0]["list_price"].as_f64().unwrap_or_default())
     }
 
     /// The products' brand field, where a brand module is installed.
@@ -297,7 +407,7 @@ impl Client {
     /// The brands products have, the most used first; `None` without a
     /// brand field. Only those in use: a brand may be any contact
     /// (`res.partner`), suppliers and customers alike.
-    pub fn brands(&mut self) -> anyhow::Result<Option<Vec<Brand>>> {
+    pub fn brands(&mut self) -> anyhow::Result<Option<Vec<Choice>>> {
         let Some(field) = self.brand_field() else { return Ok(None) };
         let groups = self.call(
             "product.template",
@@ -308,7 +418,7 @@ impl Client {
                 "aggregates": ["__count"],
             }),
         )?;
-        Ok(Some(brands(&groups, &field)))
+        Ok(Some(choices(&groups, &field)))
     }
 
     /// When the product templates `ids` last changed.
@@ -646,19 +756,30 @@ fn product(row: &Value, brand: Option<&str>) -> Product {
     }
 }
 
+/// The optional criteria whose fields `fields_get` answered.
+fn optional_fields(fields: &Value) -> Fields {
+    let has = |name: &str| fields.get(name).is_some();
+    Fields {
+        stock: has("is_storable") && has("qty_available"),
+        pos: has("available_in_pos"),
+        website: has("is_published"),
+        suppliers: has("seller_ids"),
+    }
+}
+
 /// The brand field `fields_get` answered: a many-to-one.
 fn brand_field(fields: &Value) -> Option<String> {
     BRAND_FIELDS.iter().find(|field| fields[**field]["type"] == "many2one").map(|field| field.to_string())
 }
 
-/// The brands of `formatted_read_group` grouped by `field`, the most used
-/// first.
-fn brands(groups: &Value, field: &str) -> Vec<Brand> {
+/// The brands (or suppliers) of `formatted_read_group` grouped by `field`,
+/// the most used first.
+fn choices(groups: &Value, field: &str) -> Vec<Choice> {
     let groups = groups.as_array().map(Vec::as_slice).unwrap_or_default();
-    let mut brands: Vec<Brand> = groups
+    let mut brands: Vec<Choice> = groups
         .iter()
         .filter_map(|group| {
-            Some(Brand {
+            Some(Choice {
                 id: group[field].get(0)?.as_i64()?,
                 name: group[field].get(1)?.as_str()?.trim().to_string(),
                 products: group["__count"].as_u64().unwrap_or_default(),
@@ -702,6 +823,32 @@ fn domain(criteria: &Criteria, brand: Option<&str>) -> Value {
     }
     if criteria.without_barcode {
         domain.push(json!(["barcode", "=", false]));
+    }
+    for (field, (from, before)) in [("create_date", &criteria.added), ("write_date", &criteria.updated)] {
+        domain.extend(from.iter().map(|time| json!([field, ">=", time])));
+        domain.extend(before.iter().map(|time| json!([field, "<", time])));
+    }
+    let stock = match criteria.stock {
+        Stock::Any => None,
+        Stock::Some => Some(json!(["qty_available", ">", 0])),
+        Stock::Out => Some(json!(["qty_available", "=", 0])),
+        Stock::Negative => Some(json!(["qty_available", "<", 0])),
+    };
+    if let Some(stock) = stock {
+        domain.extend([json!(["is_storable", "=", true]), stock]);
+    }
+    domain.extend(criteria.pos.map(|pos| json!(["available_in_pos", "=", pos])));
+    domain.extend(criteria.website.map(|published| json!(["is_published", "=", published])));
+    if let Some(id) = criteria.supplier_id {
+        domain.push(json!(["seller_ids.partner_id", "=", id]));
+    } else if !criteria.supplier.trim().is_empty() {
+        domain.push(json!(["seller_ids.partner_id.name", "ilike", criteria.supplier.trim()]));
+    }
+    match criteria.archived {
+        Archived::No => {}
+        Archived::Only => domain.push(json!(["active", "=", false])),
+        // Odoo's `active_test` off: both.
+        Archived::Too => {}
     }
     Value::Array(domain)
 }
@@ -769,6 +916,40 @@ mod tests {
     }
 
     #[test]
+    fn more_criteria() {
+        let criteria = Criteria {
+            added: (Some("2026-12-10 23:00:00".into()), None),
+            updated: (Some("2026-12-01 23:00:00".into()), Some("2026-12-02 23:00:00".into())),
+            stock: Stock::Negative,
+            pos: Some(true),
+            website: Some(false),
+            supplier: "Jolly".into(),
+            archived: Archived::Only,
+            ..Criteria::default()
+        };
+        assert_eq!(
+            domain(&criteria, None),
+            json!([
+                ["create_date", ">=", "2026-12-10 23:00:00"],
+                ["write_date", ">=", "2026-12-01 23:00:00"],
+                ["write_date", "<", "2026-12-02 23:00:00"],
+                ["is_storable", "=", true],
+                ["qty_available", "<", 0],
+                ["available_in_pos", "=", true],
+                ["is_published", "=", false],
+                ["seller_ids.partner_id.name", "ilike", "Jolly"],
+                ["active", "=", false]
+            ])
+        );
+        let criteria =
+            Criteria { supplier: "Jolly".into(), supplier_id: Some(4), archived: Archived::Too, ..Criteria::default() };
+        assert_eq!(domain(&criteria, None), json!([["seller_ids.partner_id", "=", 4]]));
+        // Each field, where Odoo has it.
+        let fields = json!({ "is_storable": {}, "qty_available": {}, "available_in_pos": {} });
+        assert_eq!(optional_fields(&fields), Fields { stock: true, pos: true, website: false, suppliers: false });
+    }
+
+    #[test]
     fn brand_fields() {
         // A shop's own, the community's, none; a brand in plain text is not one.
         let fields = json!({ "brand_id": { "type": "many2one", "relation": "res.partner" } });
@@ -787,7 +968,7 @@ mod tests {
             { "brand_id": [5, "Avril"], "__count": 4 },
             { "brand_id": false, "__count": 30 },
         ]);
-        let names: Vec<_> = brands(&groups, "brand_id").into_iter().map(|b| (b.id, b.name, b.products)).collect();
+        let names: Vec<_> = choices(&groups, "brand_id").into_iter().map(|b| (b.id, b.name, b.products)).collect();
         assert_eq!(names, [(9, "Bazou".to_string(), 12), (5, "Avril".to_string(), 4), (3, "Jollein".to_string(), 4)]);
     }
 

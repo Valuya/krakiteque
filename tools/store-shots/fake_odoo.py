@@ -49,7 +49,8 @@ class H(BaseHTTPRequestHandler):
         r = None
         if model == "product.product":
             if method == "search_count": r = len(P)
-            elif method == "fields_get": r = {"brand_id": {"type": "many2one"}}
+            elif method == "fields_get":
+                r = {"brand_id": {"type": "many2one"}, "is_storable": {"type": "boolean"}, "qty_available": {"type": "float"}}
             elif method == "search_read":
                 r = [row(p, lang) for p in P if match(p, lang, a.get("domain", []))][: a.get("limit") or 99]
             elif method == "read": r = [row(p, lang) for p in P if p[0] in a["ids"]]
@@ -59,6 +60,8 @@ class H(BaseHTTPRequestHandler):
         elif model == "stock.warehouse": r = [{"lot_stock_id": [8, "WH/Stock"]}]
         elif model == "product.template" and method == "formatted_read_group":
             r = [{"brand_id": [i, name], "__count": sum(p[4] == name for p in P)} for name, i in BRANDS.items()]
+        elif model == "product.template" and method == "search_read":
+            r = [{"id": 1, "list_price": max(p[3] for p in P)}]
         elif model == "product.template": r = [{"id": i, "write_date": "2026-12-01 10:00:00"} for i in a["ids"]]
         elif model == "stock.quant":
             if method == "search_read":

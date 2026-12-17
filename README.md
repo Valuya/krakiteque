@@ -221,7 +221,23 @@ shared by several products opens the same list. When nothing is found, the red
 *🔍 Search by name*, next to the scan field, opens the same window empty. Besides
 the words: brand (when Odoo has a brand module), reference, category (with
 its subcategories), price range, and *Only products without a barcode*. Forty
-products at most are listed, with the count of all those found.
+products at most are listed, with the count of all those found, sorted by name,
+newest or last updated first, cheapest or dearest first.
+
+The price range is typed, or set on the slider under it, from 0 to the highest
+price of the catalogue: its two handles and the two fields follow each other
+(an end left empty: no limit). Letting a handle go searches.
+
+*More criteria* opens the others, with the count of those in use:
+
+- **Added** and **Updated**: the last 1, 3, 7, 31 or 365 days, or from one date
+  to another (both included), typed (`17/12/2026`, `17-12-26`, `17/12`) or
+  picked in a calendar;
+- **Stock**: in stock, out of stock, negative (products whose stock Odoo tracks);
+- **At the till** (yes or no), **On the website** (yes or no), **Supplier**
+  (suggested as you type, like brands), each only when that Odoo has it: the
+  point of sale, the website shop, supplier prices;
+- **Archived** products: hidden, only them, or shown too.
 
 The brand field suggests brands as you type, case and accents aside: those the
 text starts first, then those with a word it starts, then any holding it. Pick
@@ -298,7 +314,8 @@ seconds, then quits; `KRAKITEQUE_ADD_STOCK=1` ticks *Add to the stock*,
 `KRAKITEQUE_FIX=1` clicks the scan's stock button once, and
 `KRAKITEQUE_JOURNAL=1` opens the journal; `KRAKITEQUE_SEARCH=words` opens
 the search window on these words (`KRAKITEQUE_BRAND=text` also types that in
-the brand field), `KRAKITEQUE_NEW_BARCODE=open` opens the
+the brand field, `KRAKITEQUE_CRITERIA=price:5-25;more:7;calendar` sets those
+criteria, opens the first calendar and searches), `KRAKITEQUE_NEW_BARCODE=open` opens the
 barcode window on the label scanned with `KRAKITEQUE_SCAN` (`add` or `replace`
 also clicks that button: on a test Odoo). At build time, `KRAKITEQUE_FUN_DIR=folder` takes the
 drawings from another folder than `assets/fun/`.
