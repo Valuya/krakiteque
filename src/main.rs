@@ -111,7 +111,8 @@ fn run(args: &[&str]) -> anyhow::Result<()> {
 /// Writes the label as a picture, or, for a `.pdf` name, as the very document
 /// handed to CUPS.
 fn draw(data: &LabelData, cfg: &Config, file: &str) -> anyhow::Result<()> {
-    let bitmap = label::render(data, cfg.label.width_mm, cfg.label.height_mm, cfg.label.dpi as f32 / 25.4, cfg.label.style());
+    let bitmap =
+        label::render(data, cfg.label.width_mm, cfg.label.height_mm, cfg.label.dpi as f32 / 25.4, cfg.label.style());
     #[cfg(not(windows))]
     if file.ends_with(".pdf") {
         std::fs::write(file, pdf::single_page(&bitmap, cfg.label.width_mm, cfg.label.height_mm))?;

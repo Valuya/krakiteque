@@ -54,7 +54,9 @@ fn main() {
         writeln!(
             code,
             "    Drawing {{ name_fr: {:?}, name_en: {:?}, png: include_bytes!({:?}) }},",
-            d.name_fr, d.name_en, file.display().to_string()
+            d.name_fr,
+            d.name_en,
+            file.display().to_string()
         )
         .unwrap();
     }

@@ -6,7 +6,10 @@ const FRENCH: &[(&str, &str)] = &[
     // Window
     ("Product labels", "Étiquettes produits"),
     ("Settings", "Réglages"),
-    ("This window does not have the keyboard: click in it before scanning.", "Cette fenêtre n'a pas le clavier : cliquez dedans avant de scanner."),
+    (
+        "This window does not have the keyboard: click in it before scanning.",
+        "Cette fenêtre n'a pas le clavier : cliquez dedans avant de scanner.",
+    ),
     ("Scan a product", "Scannez un produit"),
     ("Barcode or reference, then Enter", "Code-barres ou référence, puis Entrée"),
     ("Printer", "Imprimante"),
@@ -14,17 +17,26 @@ const FRENCH: &[(&str, &str)] = &[
     ("Refresh the list of printers", "Actualiser la liste des imprimantes"),
     ("Labels per scan", "Étiquettes par scan"),
     ("Print automatically", "Impression automatique"),
-    ("Print as soon as a product is scanned. Off: the label is shown first, print it with Enter.", "Imprimer dès qu'un produit est scanné. Décoché : l'étiquette s'affiche d'abord, Entrée l'imprime."),
+    (
+        "Print as soon as a product is scanned. Off: the label is shown first, print it with Enter.",
+        "Imprimer dès qu'un produit est scanné. Décoché : l'étiquette s'affiche d'abord, Entrée l'imprime.",
+    ),
     ("No printer selected.", "Aucune imprimante sélectionnée."),
     ("Printer not found: is it plugged in and switched on?", "Imprimante introuvable : est-elle branchée et allumée ?"),
     ("Paper from the driver:", "Format du pilote :"),
     ("Custom paper size", "Format personnalisé"),
-    ("The driver has no paper of this size: the label is scaled to the printer's default paper.", "Le pilote n'a pas ce format : l'étiquette est mise à l'échelle du papier par défaut de l'imprimante."),
+    (
+        "The driver has no paper of this size: the label is scaled to the printer's default paper.",
+        "Le pilote n'a pas ce format : l'étiquette est mise à l'échelle du papier par défaut de l'imprimante.",
+    ),
     ("For a Dymo, install its driver:", "Pour une Dymo, installez son pilote :"),
     // What happened
     ("Ready to scan", "Prêt à scanner"),
     ("Scan a barcode: the label prints at once.", "Scannez un code-barres : l'étiquette s'imprime aussitôt."),
-    ("Scan a barcode: the label shows here, Enter prints it.", "Scannez un code-barres : l'étiquette s'affiche ici, Entrée l'imprime."),
+    (
+        "Scan a barcode: the label shows here, Enter prints it.",
+        "Scannez un code-barres : l'étiquette s'affiche ici, Entrée l'imprime.",
+    ),
     ("Odoo is not set up yet.", "Odoo n'est pas encore configuré."),
     ("Open the settings", "Ouvrir les réglages"),
     ("Looking up", "Recherche de"),
@@ -69,7 +81,10 @@ const FRENCH: &[(&str, &str)] = &[
     // Settings
     ("Odoo address", "Adresse Odoo"),
     ("API key", "Clé API"),
-    ("In Odoo: My profile → Account security → New API key", "Dans Odoo : Mon profil → Sécurité du compte → Nouvelle clé API"),
+    (
+        "In Odoo: My profile → Account security → New API key",
+        "Dans Odoo : Mon profil → Sécurité du compte → Nouvelle clé API",
+    ),
     ("Language of the names", "Langue des noms"),
     ("Language of the Odoo user", "Langue de l'utilisateur Odoo"),
     ("Database (optional)", "Base de données (facultatif)"),

@@ -94,7 +94,8 @@ impl Client {
                     "context": { "display_default_code": false },
                 }),
             )?;
-            let products: Vec<Product> = found.as_array().map(|rows| rows.iter().map(product).collect()).unwrap_or_default();
+            let products: Vec<Product> =
+                found.as_array().map(|rows| rows.iter().map(product).collect()).unwrap_or_default();
             if !products.is_empty() {
                 return Ok(products);
             }

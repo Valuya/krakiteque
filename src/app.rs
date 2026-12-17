@@ -243,7 +243,11 @@ impl App {
             app.open_fun(&cc.egui_ctx);
             if let Some(dialog) = &mut app.fun {
                 let mut parts = pick.splitn(2, ':');
-                dialog.selected = parts.next().and_then(|n| n.parse::<usize>().ok()).and_then(|n| n.checked_sub(1)).filter(|&i| i < app.drawings.len());
+                dialog.selected = parts
+                    .next()
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .and_then(|n| n.checked_sub(1))
+                    .filter(|&i| i < app.drawings.len());
                 dialog.name = parts.next().unwrap_or_default().to_string();
             }
         }
@@ -259,7 +263,11 @@ impl App {
 
     /// Asks the driver again for its paper, when the printer or size changed.
     fn refresh_paper(&mut self, force: bool) {
-        let key = (self.cfg.printer.clone(), (self.cfg.label.width_mm * 10.0) as i32, (self.cfg.label.height_mm * 10.0) as i32);
+        let key = (
+            self.cfg.printer.clone(),
+            (self.cfg.label.width_mm * 10.0) as i32,
+            (self.cfg.label.height_mm * 10.0) as i32,
+        );
         if force || key != self.paper_key {
             self.paper = printer::paper(&self.cfg.printer, &self.cfg.label);
             self.paper_key = key;
@@ -380,7 +388,13 @@ impl App {
 
     /// Shows the label as it is sent to the printer.
     fn show(&mut self, ctx: &egui::Context, data: LabelData) {
-        let bitmap = label::render(&data, self.cfg.label.width_mm, self.cfg.label.height_mm, PREVIEW_PX_PER_MM, self.cfg.label.style());
+        let bitmap = label::render(
+            &data,
+            self.cfg.label.width_mm,
+            self.cfg.label.height_mm,
+            PREVIEW_PX_PER_MM,
+            self.cfg.label.style(),
+        );
         let image = egui::ColorImage::from_gray([bitmap.width as usize, bitmap.height as usize], &bitmap.pixels);
         let texture = ctx.load_texture("label", image, egui::TextureOptions::LINEAR);
         self.shown = Some((data, texture));
@@ -420,7 +434,11 @@ impl App {
             for drawing in fun::DRAWINGS {
                 let Ok(image) = drawing.decode() else { continue };
                 let size = [image.width as usize, image.height as usize];
-                let thumbnail = ctx.load_texture(drawing.name_en, egui::ColorImage::from_gray(size, &image.pixels), egui::TextureOptions::LINEAR);
+                let thumbnail = ctx.load_texture(
+                    drawing.name_en,
+                    egui::ColorImage::from_gray(size, &image.pixels),
+                    egui::TextureOptions::LINEAR,
+                );
                 self.drawings.push(Choice { name: drawing.name(), image: Arc::new(image), thumbnail });
             }
         }
@@ -435,8 +453,14 @@ impl App {
             let stale = dialog.preview.as_ref().is_none_or(|(drawn, name, _)| *drawn != i || *name != dialog.name);
             if stale {
                 let art = FunLabel { drawing: self.drawings[i].image.clone(), text: dialog.name.clone() };
-                let bitmap = art.render(self.cfg.label.width_mm, self.cfg.label.height_mm, PREVIEW_PX_PER_MM, self.cfg.label.style());
-                let image = egui::ColorImage::from_gray([bitmap.width as usize, bitmap.height as usize], &bitmap.pixels);
+                let bitmap = art.render(
+                    self.cfg.label.width_mm,
+                    self.cfg.label.height_mm,
+                    PREVIEW_PX_PER_MM,
+                    self.cfg.label.style(),
+                );
+                let image =
+                    egui::ColorImage::from_gray([bitmap.width as usize, bitmap.height as usize], &bitmap.pixels);
                 let texture = ctx.load_texture("fun-label", image, egui::TextureOptions::LINEAR);
                 dialog.preview = Some((i, dialog.name.clone(), texture));
             }
@@ -509,9 +533,10 @@ impl App {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let ready = dialog.selected.is_some() && has_printer && !matches!(dialog.state, FunState::Printing);
-                    let button = Button::new(bold(&format!("★  {}", tr("Print my label!")), 22.0).color(Color32::WHITE))
-                        .fill(OLIVE)
-                        .min_size(Vec2::new(0.0, 56.0));
+                    let button =
+                        Button::new(bold(&format!("★  {}", tr("Print my label!")), 22.0).color(Color32::WHITE))
+                            .fill(OLIVE)
+                            .min_size(Vec2::new(0.0, 56.0));
                     print = ui.add_enabled(ready, button).clicked();
                     close = ui.add(Button::new(bold(tr("Close"), 17.0)).min_size(Vec2::new(0.0, 56.0))).clicked()
                         || ui.input(|i| i.key_pressed(Key::Escape));
@@ -634,7 +659,8 @@ impl App {
                 Paper::Label(name) => (format!("✔  {} {name} ({size})", tr("Paper from the driver:")), OLIVE),
                 Paper::Custom => (format!("✔  {} ({size})", tr("Custom paper size")), OLIVE),
                 Paper::Default => {
-                    let scaled = tr("The driver has no paper of this size: the label is scaled to the printer's default paper.");
+                    let scaled =
+                        tr("The driver has no paper of this size: the label is scaled to the printer's default paper.");
                     (format!("⚠  {scaled}"), AMBER)
                 }
             }
@@ -791,110 +817,138 @@ impl App {
         let Some(settings) = &mut self.settings else { return };
         let (mut save, mut cancel, mut check, mut test) = (false, false, false, false);
         let printer = self.cfg.printer.clone();
-        egui::Modal::new(egui::Id::new("settings")).frame(card(CARD, LINE).inner_margin(Margin::same(22))).show(ctx, |ui| {
-            ui.set_width(500.0);
-            ui.label(bold(tr("Settings"), 22.0).color(NAVY));
-            ui.add_space(10.0);
+        egui::Modal::new(egui::Id::new("settings")).frame(card(CARD, LINE).inner_margin(Margin::same(22))).show(
+            ctx,
+            |ui| {
+                ui.set_width(500.0);
+                ui.label(bold(tr("Settings"), 22.0).color(NAVY));
+                ui.add_space(10.0);
 
-            section(ui, "Odoo");
-            egui::Grid::new("odoo").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
-                ui.label(tr("Odoo address"));
-                ui.add_sized(FIELD, TextEdit::singleline(&mut settings.odoo.url).hint_text("https://www.example.com"));
-                ui.end_row();
-                ui.label(tr("API key"));
-                ui.add_sized(FIELD, TextEdit::singleline(&mut settings.odoo.api_key).password(true))
-                    .on_hover_text(tr("In Odoo: My profile → Account security → New API key"));
-                ui.end_row();
-                ui.label(tr("Language of the names"));
-                language_choice(ui, &mut settings.odoo.lang);
-                ui.end_row();
-                ui.label(tr("Database (optional)"));
-                ui.add_sized(FIELD, TextEdit::singleline(&mut settings.odoo.database));
-                ui.end_row();
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                check = ui.add_enabled(settings.odoo.is_complete(), Button::new(tr("Test the connection"))).clicked();
-                match &settings.check {
-                    Check::NotRun => {}
-                    Check::Running => {
-                        ui.add(egui::Spinner::new().color(TEAL));
-                        ui.label(RichText::new(tr("Testing…")).color(MUTED));
-                    }
-                    Check::Passed(count) => {
-                        let text = format!("✔  {} — {count} {}", tr("Connected"), tr("products visible"));
-                        ui.label(RichText::new(text).color(OLIVE));
-                    }
-                    Check::Failed(message) => {
-                        ui.add(Label::new(RichText::new(format!("✖  {message}")).color(RED)).wrap());
-                    }
-                }
-            });
-
-            ui.add_space(16.0);
-            section(ui, tr("Label"));
-            ui.horizontal(|ui| {
-                ui.label(tr("Width"));
-                ui.add(egui::DragValue::new(&mut settings.width_mm).range(15.0..=150.0).speed(1.0).fixed_decimals(0).suffix(" mm"));
-                ui.add_space(8.0);
-                ui.label(tr("Height"));
-                ui.add(egui::DragValue::new(&mut settings.height_mm).range(10.0..=150.0).speed(1.0).fixed_decimals(0).suffix(" mm"));
-                ui.add_space(8.0);
-                if ui.button("57 × 32").on_hover_text("Dymo 11354").clicked() {
-                    let standard = LabelConfig::default();
-                    (settings.width_mm, settings.height_mm) = (standard.width_mm, standard.height_mm);
-                }
-            });
-            ui.checkbox(&mut settings.logo, tr("Shop logo on the label"));
-            ui.checkbox(&mut settings.rotate, tr("Turn the label a quarter turn")).on_hover_text(tr(
-                "When the label comes out sideways and cut off: some drivers feed it the other way round.",
-            ));
-
-            ui.add_space(16.0);
-            section(ui, tr("Printer"));
-            ui.horizontal(|ui| {
-                let name = if printer.is_empty() { "—".to_string() } else { display(&printer) };
-                ui.label(RichText::new(name).color(INK));
-                test = ui.add_enabled(!printer.is_empty(), Button::new(tr("Print a test label"))).clicked();
-            });
-            // The roll's paper: picking it also sets the label's size.
-            ui.horizontal(|ui| {
-                ui.label(tr("Paper (the roll's)"));
-                let shown = if settings.paper.is_empty() { tr("Automatic").to_string() } else { settings.paper.clone() };
-                egui::ComboBox::from_id_salt("paper").selected_text(shown).width(300.0).height(360.0).show_ui(ui, |ui| {
-                    // Type a number, the list keeps what matches.
-                    let search = ui.add(
-                        TextEdit::singleline(&mut settings.paper_search).hint_text(tr("Type to search…")).desired_width(f32::INFINITY),
+                section(ui, "Odoo");
+                egui::Grid::new("odoo").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
+                    ui.label(tr("Odoo address"));
+                    ui.add_sized(
+                        FIELD,
+                        TextEdit::singleline(&mut settings.odoo.url).hint_text("https://www.example.com"),
                     );
-                    if !search.has_focus() {
-                        search.request_focus();
-                    }
-                    ui.separator();
-                    let wanted = settings.paper_search.trim().to_lowercase();
-                    if wanted.is_empty() {
-                        ui.selectable_value(&mut settings.paper, String::new(), tr("Automatic"));
-                    }
-                    for (name, size) in settings.papers.iter().filter(|(name, _)| name.to_lowercase().contains(&wanted)) {
-                        let text = format!("{name}  —  {} × {} mm", mm(size.0.min(size.1)), mm(size.0.max(size.1)));
-                        if ui.selectable_label(settings.paper == *name, text).clicked() {
-                            settings.paper = name.clone();
-                            // The label lies along the roll: long side first.
-                            settings.width_mm = size.0.max(size.1).round();
-                            settings.height_mm = size.0.min(size.1).round();
+                    ui.end_row();
+                    ui.label(tr("API key"));
+                    ui.add_sized(FIELD, TextEdit::singleline(&mut settings.odoo.api_key).password(true))
+                        .on_hover_text(tr("In Odoo: My profile → Account security → New API key"));
+                    ui.end_row();
+                    ui.label(tr("Language of the names"));
+                    language_choice(ui, &mut settings.odoo.lang);
+                    ui.end_row();
+                    ui.label(tr("Database (optional)"));
+                    ui.add_sized(FIELD, TextEdit::singleline(&mut settings.odoo.database));
+                    ui.end_row();
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    check =
+                        ui.add_enabled(settings.odoo.is_complete(), Button::new(tr("Test the connection"))).clicked();
+                    match &settings.check {
+                        Check::NotRun => {}
+                        Check::Running => {
+                            ui.add(egui::Spinner::new().color(TEAL));
+                            ui.label(RichText::new(tr("Testing…")).color(MUTED));
+                        }
+                        Check::Passed(count) => {
+                            let text = format!("✔  {} — {count} {}", tr("Connected"), tr("products visible"));
+                            ui.label(RichText::new(text).color(OLIVE));
+                        }
+                        Check::Failed(message) => {
+                            ui.add(Label::new(RichText::new(format!("✖  {message}")).color(RED)).wrap());
                         }
                     }
                 });
-            });
 
-            ui.add_space(16.0);
-            let file = format!("{} {}", tr("Settings file:"), config::path().display());
-            ui.label(RichText::new(file).size(12.0).color(MUTED));
-            ui.add_space(12.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                save = primary(ui, tr("Save")).clicked();
-                cancel = ui.button(tr("Cancel")).clicked() || ui.input(|i| i.key_pressed(Key::Escape));
-            });
-        });
+                ui.add_space(16.0);
+                section(ui, tr("Label"));
+                ui.horizontal(|ui| {
+                    ui.label(tr("Width"));
+                    ui.add(
+                        egui::DragValue::new(&mut settings.width_mm)
+                            .range(15.0..=150.0)
+                            .speed(1.0)
+                            .fixed_decimals(0)
+                            .suffix(" mm"),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(tr("Height"));
+                    ui.add(
+                        egui::DragValue::new(&mut settings.height_mm)
+                            .range(10.0..=150.0)
+                            .speed(1.0)
+                            .fixed_decimals(0)
+                            .suffix(" mm"),
+                    );
+                    ui.add_space(8.0);
+                    if ui.button("57 × 32").on_hover_text("Dymo 11354").clicked() {
+                        let standard = LabelConfig::default();
+                        (settings.width_mm, settings.height_mm) = (standard.width_mm, standard.height_mm);
+                    }
+                });
+                ui.checkbox(&mut settings.logo, tr("Shop logo on the label"));
+                ui.checkbox(&mut settings.rotate, tr("Turn the label a quarter turn")).on_hover_text(tr(
+                    "When the label comes out sideways and cut off: some drivers feed it the other way round.",
+                ));
+
+                ui.add_space(16.0);
+                section(ui, tr("Printer"));
+                ui.horizontal(|ui| {
+                    let name = if printer.is_empty() { "—".to_string() } else { display(&printer) };
+                    ui.label(RichText::new(name).color(INK));
+                    test = ui.add_enabled(!printer.is_empty(), Button::new(tr("Print a test label"))).clicked();
+                });
+                // The roll's paper: picking it also sets the label's size.
+                ui.horizontal(|ui| {
+                    ui.label(tr("Paper (the roll's)"));
+                    let shown =
+                        if settings.paper.is_empty() { tr("Automatic").to_string() } else { settings.paper.clone() };
+                    egui::ComboBox::from_id_salt("paper").selected_text(shown).width(300.0).height(360.0).show_ui(
+                        ui,
+                        |ui| {
+                            // Type a number, the list keeps what matches.
+                            let search = ui.add(
+                                TextEdit::singleline(&mut settings.paper_search)
+                                    .hint_text(tr("Type to search…"))
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if !search.has_focus() {
+                                search.request_focus();
+                            }
+                            ui.separator();
+                            let wanted = settings.paper_search.trim().to_lowercase();
+                            if wanted.is_empty() {
+                                ui.selectable_value(&mut settings.paper, String::new(), tr("Automatic"));
+                            }
+                            for (name, size) in
+                                settings.papers.iter().filter(|(name, _)| name.to_lowercase().contains(&wanted))
+                            {
+                                let text =
+                                    format!("{name}  —  {} × {} mm", mm(size.0.min(size.1)), mm(size.0.max(size.1)));
+                                if ui.selectable_label(settings.paper == *name, text).clicked() {
+                                    settings.paper = name.clone();
+                                    // The label lies along the roll: long side first.
+                                    settings.width_mm = size.0.max(size.1).round();
+                                    settings.height_mm = size.0.min(size.1).round();
+                                }
+                            }
+                        },
+                    );
+                });
+
+                ui.add_space(16.0);
+                let file = format!("{} {}", tr("Settings file:"), config::path().display());
+                ui.label(RichText::new(file).size(12.0).color(MUTED));
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    save = primary(ui, tr("Save")).clicked();
+                    cancel = ui.button(tr("Cancel")).clicked() || ui.input(|i| i.key_pressed(Key::Escape));
+                });
+            },
+        );
 
         // What the dialog holds, as a configuration to try or to keep.
         let mut tried = self.cfg.clone();
@@ -934,7 +988,8 @@ impl App {
         if let Some(image) = shot {
             let rgba: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_array()).collect();
             let saved = std::fs::File::create(path).map_err(anyhow::Error::from).and_then(|file| {
-                let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), image.size[0] as u32, image.size[1] as u32);
+                let mut encoder =
+                    png::Encoder::new(std::io::BufWriter::new(file), image.size[0] as u32, image.size[1] as u32);
                 encoder.set_color(png::ColorType::Rgba);
                 encoder.write_header()?.write_image_data(&rgba)?;
                 Ok(())
@@ -970,7 +1025,8 @@ impl Settings {
 /// "30336", "11354" before "30252"), then by name.
 fn sorted_papers(mut papers: Vec<(String, (f32, f32))>) -> Vec<(String, (f32, f32))> {
     fn key(name: &str) -> (u64, String) {
-        let digits: String = name.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
+        let digits: String =
+            name.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
         (digits.parse().unwrap_or(u64::MAX), name.to_lowercase())
     }
     papers.sort_by_key(|(name, _)| key(name));
@@ -1008,7 +1064,8 @@ fn language_choice(ui: &mut egui::Ui, lang: &mut String) {
     if !choices.iter().any(|(code, _)| code == lang.as_str()) {
         choices.push((lang.clone(), lang.clone()));
     }
-    let selected = choices.iter().find(|(code, _)| code == lang.as_str()).map(|(_, name)| name.clone()).unwrap_or_default();
+    let selected =
+        choices.iter().find(|(code, _)| code == lang.as_str()).map(|(_, name)| name.clone()).unwrap_or_default();
     egui::ComboBox::from_id_salt("lang").selected_text(selected).width(FIELD[0]).show_ui(ui, |ui| {
         for (code, name) in choices {
             ui.selectable_value(lang, code, name);

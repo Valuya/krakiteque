@@ -76,7 +76,15 @@ impl Default for LabelConfig {
     /// Odoo's "Dymo Label Sheet" paper format: 57 × 32 mm (Dymo 11354), on a
     /// 300 dpi LabelWriter.
     fn default() -> Self {
-        LabelConfig { width_mm: 57.0, height_mm: 32.0, rotate: false, paper: String::new(), logo: false, dpi: 300, decimal_separator: ",".into() }
+        LabelConfig {
+            width_mm: 57.0,
+            height_mm: 32.0,
+            rotate: false,
+            paper: String::new(),
+            logo: false,
+            dpi: 300,
+            decimal_separator: ",".into(),
+        }
     }
 }
 
