@@ -473,6 +473,10 @@ impl App {
             if let Ok(brand) = std::env::var("KRAKITEQUE_BRAND") {
                 app.type_brand(brand);
             }
+            // And these criteria set (see `debug_criteria`).
+            if let Ok(criteria) = std::env::var("KRAKITEQUE_CRITERIA") {
+                app.debug_criteria(&criteria);
+            }
         }
         // Debug aid: open the fun-label dialog, with this drawing picked
         // (a number, from 1) and this name.

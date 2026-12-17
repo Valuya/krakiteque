@@ -1,29 +1,38 @@
 //! Finding a product without its code: by words of its name, its brand, its
-//! reference, its category, its price. A click on a product does what
-//! scanning it would have done.
+//! reference, its category, its price, its dates and more. A click on a
+//! product does what scanning it would have done.
 
+mod pickers;
+mod suggest;
+
+use chrono::Local;
 use eframe::egui::{
-    self, Align, Button, Color32, CornerRadius, FontId, Frame, Key, Label, Layout, Margin, Modifiers, Popup,
-    PopupCloseBehavior, RichText, Sense, Stroke, StrokeKind, TextEdit, UiBuilder, Vec2,
+    self, Align, Button, Color32, CornerRadius, FontId, Frame, Key, Label, Layout, Margin, Popup, RichText, Sense,
+    Stroke, StrokeKind, TextEdit, UiBuilder, Vec2,
 };
 
 use super::PAGE;
 use super::thumbnails::{Thumb, Thumbnails};
 use super::{AMBER, AMBER_BG, App, CARD, Event, INK, Job, LINE, MUTED, NAVY, OLIVE, RED, TEAL, bold, card};
 use crate::i18n::tr;
-use crate::odoo::{Brand, Client, Criteria, Found, Product};
+use crate::odoo::{Archived, Choice, Client, Criteria, Fields, Found, Order, Product, Stock};
+use pickers::{Period, price};
+use suggest::{Suggest, fold};
 
 /// Products listed at most: past that, more words narrow the list.
 pub const RESULTS: usize = 40;
-
-/// Brands suggested at most under the brand field.
-const SUGGESTIONS: usize = 8;
 
 /// What the dialog's criteria choose from, read once.
 pub struct Lists {
     pub categories: Vec<(i64, String)>,
     /// The brands in use; `None` where products have no brand.
-    pub brands: Option<Vec<Brand>>,
+    pub brands: Option<Vec<Choice>>,
+    /// The suppliers products have: none without supplier prices.
+    pub suppliers: Vec<Choice>,
+    /// The optional criteria this Odoo has the fields for.
+    pub fields: Fields,
+    /// The end of the price slider: the highest price, rounded up.
+    pub top_price: f64,
 }
 
 /// Reads the lists (the worker's side).
@@ -31,7 +40,11 @@ pub(super) fn lists(client: &mut Client) -> Result<Lists, String> {
     let categories = client.categories().map_err(|e| format!("{e:#}"))?;
     // Without the brands, the brand field still searches by name.
     let brands = client.brands().unwrap_or_else(|_| client.brand_field().map(|_| Vec::new()));
-    Ok(Lists { categories, brands })
+    // Each of the others missing: the dialog does without it.
+    let fields = client.fields().unwrap_or_default();
+    let suppliers = if fields.suppliers { client.suppliers().unwrap_or_default() } else { Vec::new() };
+    let top_price = pickers::slider_top(client.top_price().unwrap_or_default());
+    Ok(Lists { categories, brands, suppliers, fields, top_price })
 }
 
 pub struct Search {
@@ -39,6 +52,11 @@ pub struct Search {
     /// The prices as typed.
     min_price: String,
     max_price: String,
+    /// When products were added, and last changed.
+    added: Period,
+    updated: Period,
+    /// The criteria past the first ones are shown.
+    more: bool,
     /// The scanned code the dialog opened for, if any: written in the journal.
     code: Option<String>,
     /// Why the dialog opened by itself, said above the list.
@@ -46,10 +64,31 @@ pub struct Search {
     state: State,
     /// Put the keyboard in the words' field, once.
     focus: bool,
-    /// Brands are suggested under the brand field.
-    suggest: bool,
-    /// The suggestion the arrow keys are on.
-    highlight: Option<usize>,
+    /// The names suggested under the brand and supplier fields.
+    brands: Suggest,
+    suppliers: Suggest,
+    /// Debug aids: search once the lists are read; open a calendar.
+    run: bool,
+    calendar: bool,
+}
+
+impl Search {
+    /// The criteria past the first ones in use.
+    fn more_in_use(&self) -> usize {
+        let c = &self.criteria;
+        [
+            self.added.is_set(),
+            self.updated.is_set(),
+            c.stock != Stock::Any,
+            c.pos.is_some(),
+            c.website.is_some(),
+            !c.supplier.trim().is_empty(),
+            c.archived != Archived::No,
+        ]
+        .into_iter()
+        .filter(|used| *used)
+        .count()
+    }
 }
 
 enum State {
@@ -67,6 +106,11 @@ pub(super) fn button(ui: &mut egui::Ui) -> bool {
         .clicked()
 }
 
+/// A criterion's name, left of it.
+fn name(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).color(MUTED));
+}
+
 impl App {
     /// Opens the dialog on `words`, searching at once when there are some;
     /// with `found`, shows them instead.
@@ -79,6 +123,9 @@ impl App {
             criteria: Criteria { words, ..Criteria::default() },
             min_price: String::new(),
             max_price: String::new(),
+            added: Period::default(),
+            updated: Period::default(),
+            more: false,
             code: None,
             intro: None,
             state: match found {
@@ -86,8 +133,10 @@ impl App {
                 None => State::Idle,
             },
             focus: true,
-            suggest: false,
-            highlight: None,
+            brands: Suggest::default(),
+            suppliers: Suggest::default(),
+            run: false,
+            calendar: false,
         };
         if searching {
             dialog.state = State::Searching;
@@ -146,10 +195,38 @@ impl App {
     /// Debug aid: `typed` in the brand field, its suggestions shown.
     pub(super) fn type_brand(&mut self, typed: String) {
         if let Some(dialog) = &mut self.search {
-            dialog.criteria.brand = typed;
-            dialog.suggest = true;
             dialog.focus = false;
+            dialog.criteria.brand = typed;
+            dialog.brands.suggest = true;
         }
+    }
+
+    /// Debug aid: criteria set, then searched, from `KRAKITEQUE_CRITERIA`:
+    /// "price:5-25", "more:7" (the other criteria shown, added in the last 7
+    /// days), "more:1/12/2026-17/12/2026", "calendar" (its first one open),
+    /// joined by ";".
+    pub(super) fn debug_criteria(&mut self, criteria: &str) {
+        let Some(dialog) = &mut self.search else { return };
+        for part in criteria.split(';') {
+            let (key, value) = part.split_once(':').unwrap_or((part, ""));
+            match key {
+                "price" => {
+                    let (min, max) = value.split_once('-').unwrap_or((value, ""));
+                    (dialog.min_price, dialog.max_price) = (min.to_string(), max.to_string());
+                }
+                "more" => {
+                    dialog.more = true;
+                    if let Ok(days) = value.parse() {
+                        dialog.added.days = Some(days);
+                    } else if let Some((from, to)) = value.split_once('-') {
+                        (dialog.added.from, dialog.added.to) = (from.to_string(), to.to_string());
+                    }
+                }
+                "calendar" => dialog.calendar = true,
+                _ => {}
+            }
+        }
+        dialog.run = true;
     }
 
     /// A dialog waits for Odoo.
@@ -162,16 +239,30 @@ impl App {
 
     pub(super) fn search_dialog(&mut self, ctx: &egui::Context) {
         self.thumbnails.poll(ctx);
+        // Escape closes a list or a calendar first.
+        let popup = Popup::is_any_open(ctx);
         let Some(dialog) = &mut self.search else { return };
         let thumbnails = &self.thumbnails;
         let (mut search, mut close, mut picked) = (false, false, None);
-        let width = (ctx.content_rect().width() - 2.0 * 24.0 - 40.0).clamp(320.0, 760.0);
-        let height = (ctx.content_rect().height() - 430.0).max(160.0);
+        let width = (ctx.content_rect().width() - 2.0 * 24.0 - 40.0).clamp(320.0, 860.0);
         let separator = self.cfg.label.decimal_separator.clone();
-        let (categories, brands) = match &self.categories {
-            Some(lists) => (lists.categories.as_slice(), lists.brands.as_deref()),
-            None => (&[][..], None),
-        };
+        let lists = self.categories.as_ref();
+        let categories = lists.map_or(&[][..], |l| l.categories.as_slice());
+        let brands = lists.and_then(|l| l.brands.as_deref());
+        let suppliers = lists.map_or(&[][..], |l| l.suppliers.as_slice());
+        let fields = lists.map(|l| l.fields).unwrap_or_default();
+        let top_price = lists.map_or(0.0, |l| l.top_price);
+        // The rows of the other criteria take room from the list.
+        let more_rows =
+            5 + [fields.stock, fields.pos, fields.website, !suppliers.is_empty()].iter().filter(|f| **f).count();
+        let more_height = if dialog.more { more_rows as f32 * 42.0 + 30.0 } else { 0.0 };
+        let height = (ctx.content_rect().height() - 470.0 - more_height).max(160.0);
+        if lists.is_some() {
+            search |= std::mem::take(&mut dialog.run);
+            if std::mem::take(&mut dialog.calendar) {
+                Popup::open_id(ctx, egui::Id::new("added").with("from"));
+            }
+        }
         egui::Modal::new(egui::Id::new("search")).frame(card(CARD, LINE).inner_margin(Margin::same(22))).show(
             ctx,
             |ui| {
@@ -194,30 +285,41 @@ impl App {
                         });
                 }
                 let mut enter = false;
-                let words = ui.add(
-                    TextEdit::singleline(&mut dialog.criteria.words)
-                        .hint_text(tr("Words of the name, brand, reference or barcode"))
-                        .font(FontId::proportional(22.0))
-                        .margin(Margin::symmetric(12, 8))
-                        .desired_width(f32::INFINITY),
-                );
-                if std::mem::take(&mut dialog.focus) {
-                    words.request_focus();
-                }
-                enter |= words.lost_focus();
+                ui.horizontal(|ui| {
+                    // The button first, from the right: the field takes the rest.
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let button = Button::new(bold(&format!("🔍  {}", tr("Search")), 17.0).color(Color32::WHITE))
+                            .fill(NAVY)
+                            .min_size(Vec2::new(150.0, 46.0));
+                        search |= ui.add(button).clicked();
+                        let words = ui.add(
+                            TextEdit::singleline(&mut dialog.criteria.words)
+                                .hint_text(tr("Words of the name, brand, reference or barcode"))
+                                .font(FontId::proportional(22.0))
+                                .margin(Margin::symmetric(12, 8))
+                                .desired_width(f32::INFINITY),
+                        );
+                        if std::mem::take(&mut dialog.focus) {
+                            words.request_focus();
+                        }
+                        enter |= words.lost_focus();
+                    });
+                });
                 egui::Grid::new("criteria").num_columns(4).spacing([10.0, 8.0]).show(ui, |ui| {
                     let field = [(width - 220.0) / 2.0, 30.0];
                     if let Some(brands) = brands {
-                        ui.label(RichText::new(tr("Brand")).color(MUTED));
-                        let (lost, picked) = brand_field(ui, dialog, brands, field);
+                        name(ui, tr("Brand"));
+                        let id = egui::Id::new("brand-field");
+                        let text = &mut dialog.criteria.brand;
+                        let (lost, picked) = suggest::field(ui, id, text, &mut dialog.brands, brands, field);
                         enter |= lost;
                         search |= picked;
                     }
-                    ui.label(RichText::new(tr("Reference")).color(MUTED));
+                    name(ui, tr("Reference"));
                     enter |= ui.add_sized(field, TextEdit::singleline(&mut dialog.criteria.reference)).lost_focus();
                     ui.end_row();
                     if !categories.is_empty() {
-                        ui.label(RichText::new(tr("Category")).color(MUTED));
+                        name(ui, tr("Category"));
                         let chosen = dialog
                             .criteria
                             .category
@@ -236,8 +338,11 @@ impl App {
                                         ui.selectable_value(&mut dialog.criteria.category, Some(*id), name).clicked();
                                 }
                             });
+                    } else {
+                        ui.label("");
+                        ui.label("");
                     }
-                    ui.label(RichText::new(tr("Price")).color(MUTED));
+                    name(ui, tr("Price"));
                     ui.horizontal(|ui| {
                         let price = [(field[0] - 70.0) / 2.0, 30.0];
                         enter |= ui
@@ -250,18 +355,40 @@ impl App {
                         ui.label("€");
                     });
                     ui.end_row();
+                    if top_price > 0.0 {
+                        for _ in 0..3 {
+                            ui.label("");
+                        }
+                        ui.scope(|ui| {
+                            ui.set_width(field[0]);
+                            let (min, max) = (&mut dialog.min_price, &mut dialog.max_price);
+                            search |= pickers::price_range(ui, min, max, top_price, &separator);
+                        });
+                        ui.end_row();
+                    }
                 });
                 ui.horizontal(|ui| {
                     search |= ui
                         .checkbox(&mut dialog.criteria.without_barcode, tr("Only products without a barcode"))
                         .changed();
+                    ui.add_space(12.0);
+                    let used = dialog.more_in_use();
+                    let mut label = format!("{}  {}", if dialog.more { "⏷" } else { "⏵" }, tr("More criteria"));
+                    if used > 0 {
+                        label = format!("{label} ({used})");
+                    }
+                    let toggle = Button::selectable(dialog.more, bold(&label, 15.0)).min_size(Vec2::new(0.0, 32.0));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let button = Button::new(bold(&format!("🔍  {}", tr("Search")), 17.0).color(Color32::WHITE))
-                            .fill(NAVY)
-                            .min_size(Vec2::new(150.0, 44.0));
-                        search |= ui.add(button).clicked();
+                        if ui.add(toggle).clicked() {
+                            dialog.more = !dialog.more;
+                        }
                     });
                 });
+                if dialog.more {
+                    let (now, lost) = more_criteria(ui, dialog, fields, suppliers, width);
+                    search |= now;
+                    enter |= lost;
+                }
                 search |= enter && ui.input(|i| i.key_pressed(Key::Enter));
                 ui.add_space(4.0);
                 match &dialog.state {
@@ -291,7 +418,12 @@ impl App {
                         } else {
                             format!("{} {} — {}", found.products.len(), tr("products"), tr("click the right one."))
                         };
-                        ui.label(RichText::new(count).color(MUTED));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(count).color(MUTED));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                search |= order(ui, &mut dialog.criteria.order);
+                            });
+                        });
                         // Room for the rows, the window allowing.
                         let rows = (found.products.len() as f32 * 70.0).min(height);
                         egui::ScrollArea::vertical()
@@ -311,13 +443,22 @@ impl App {
             },
         );
         if search {
-            // A brand by its name: the very one, when the dialog knows it.
-            let typed = fold(dialog.criteria.brand.trim());
-            dialog.criteria.brand_id = brands.unwrap_or_default().iter().find(|b| fold(&b.name) == typed).map(|b| b.id);
-            dialog.criteria.min_price = price(&dialog.min_price);
-            dialog.criteria.max_price = price(&dialog.max_price);
+            let criteria = &mut dialog.criteria;
+            // A brand or a supplier by its name: the very one, when the
+            // dialog knows it.
+            let known = |choices: &[Choice], typed: &str| {
+                let typed = fold(typed.trim());
+                choices.iter().find(|c| fold(&c.name) == typed).map(|c| c.id)
+            };
+            criteria.brand_id = known(brands.unwrap_or_default(), &criteria.brand);
+            criteria.supplier_id = known(suppliers, &criteria.supplier);
+            criteria.min_price = price(&dialog.min_price);
+            criteria.max_price = price(&dialog.max_price);
+            let now = Local::now();
+            criteria.added = dialog.added.bounds(now);
+            criteria.updated = dialog.updated.bounds(now);
             dialog.state = State::Searching;
-            let job = Job::Search(dialog.criteria.clone());
+            let job = Job::Search(criteria.clone());
             let _ = self.jobs.send((job, self.cfg.clone()));
         }
         if let Some(product) = picked {
@@ -330,7 +471,7 @@ impl App {
                 .unwrap_or_default();
             self.search = None;
             self.pick(product, code);
-        } else if close || ctx.input(|i| i.key_pressed(Key::Escape)) {
+        } else if close || (!popup && ctx.input(|i| i.key_pressed(Key::Escape))) {
             self.search = None;
         }
     }
@@ -346,139 +487,87 @@ impl App {
     }
 }
 
-/// The brand field, suggesting the brands that match what is typed. Gives
-/// whether it lost the keyboard (Enter searches), and whether a brand was
-/// picked (it searches at once).
-fn brand_field(ui: &mut egui::Ui, dialog: &mut Search, brands: &[Brand], size: [f32; 2]) -> (bool, bool) {
-    let id = egui::Id::new("brand-field");
-    let suggestions = suggestions(brands, &dialog.criteria.brand);
-    let shown = dialog.suggest && !suggestions.is_empty();
-    let mut picked = None;
-    // Escape closes the list, not the dialog.
-    if shown && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-        dialog.suggest = false;
-    }
-    // The keys that move through the list, taken before the field sees them.
-    if shown && ui.memory(|m| m.has_focus(id)) {
-        let (down, up) = ui.input_mut(|i| {
-            (i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::ArrowUp))
-        });
-        let last = suggestions.len() - 1;
-        if down {
-            dialog.highlight = Some(dialog.highlight.map_or(0, |i| (i + 1).min(last)));
-        }
-        if up {
-            dialog.highlight = dialog.highlight.and_then(|i| i.checked_sub(1));
-        }
-    }
-    let response =
-        ui.add_sized(size, TextEdit::singleline(&mut dialog.criteria.brand).id(id).hint_text(tr("Type, then pick")));
-    if response.changed() {
-        dialog.suggest = true;
-        dialog.highlight = None;
-    }
-    // Those of the text as it is now.
-    let suggestions = self::suggestions(brands, &dialog.criteria.brand);
-    let lost = response.lost_focus();
-    if lost {
-        let (enter, tab) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Tab)));
-        if enter {
-            picked = dialog.highlight.filter(|_| shown);
-        }
-        // Left with the keyboard. Left with a click: the list takes it, or
-        // closes, clicked outside.
-        if enter || tab {
-            dialog.suggest = false;
-        }
-    }
-    let mut open = dialog.suggest && !suggestions.is_empty();
-    let list = Popup::from_response(&response)
-        .id(id.with("suggestions"))
-        .open_bool(&mut open)
-        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-        .width(size[0])
-        .show(|ui| {
-            ui.set_min_width(size[0] - 12.0);
-            for (i, brand) in suggestions.iter().enumerate() {
-                let text = RichText::new(&brand.name).size(16.0);
-                let button = Button::selectable(dialog.highlight == Some(i), text)
-                    .min_size(Vec2::new(ui.available_width(), 32.0));
-                if ui.add(button).clicked() {
-                    picked = Some(i);
-                }
+/// The criteria past the first ones, those this Odoo has the fields for.
+/// Gives whether to search at once, and whether a field let the keyboard go.
+fn more_criteria(
+    ui: &mut egui::Ui,
+    dialog: &mut Search,
+    fields: Fields,
+    suppliers: &[Choice],
+    width: f32,
+) -> (bool, bool) {
+    let (mut now, mut lost) = (false, false);
+    Frame::new().fill(PAGE).corner_radius(8).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        egui::Grid::new("more-criteria").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
+            for (label, period, id) in
+                [(tr("Added"), &mut dialog.added, "added"), (tr("Updated"), &mut dialog.updated, "updated")]
+            {
+                name(ui, label);
+                let (at_once, left) = pickers::period(ui, egui::Id::new(id), period);
+                now |= at_once;
+                lost |= left;
+                ui.end_row();
             }
+            let criteria = &mut dialog.criteria;
+            if fields.stock {
+                name(ui, tr("Stock"));
+                let options = [
+                    (Stock::Any, tr("Any")),
+                    (Stock::Some, tr("In stock")),
+                    (Stock::Out, tr("Out of stock")),
+                    (Stock::Negative, tr("Negative")),
+                ];
+                now |= pickers::choices(ui, &mut criteria.stock, &options);
+                ui.end_row();
+            }
+            let yes_no = [(None, tr("Any")), (Some(true), tr("Yes")), (Some(false), tr("No"))];
+            if fields.pos {
+                name(ui, tr("Sold at the till"));
+                now |= pickers::choices(ui, &mut criteria.pos, &yes_no);
+                ui.end_row();
+            }
+            if fields.website {
+                name(ui, tr("On the website"));
+                now |= pickers::choices(ui, &mut criteria.website, &yes_no);
+                ui.end_row();
+            }
+            if !suppliers.is_empty() {
+                name(ui, tr("Supplier"));
+                let size = [(width - 220.0) / 2.0, 30.0];
+                let id = egui::Id::new("supplier-field");
+                let text = &mut criteria.supplier;
+                let (left, picked) = suggest::field(ui, id, text, &mut dialog.suppliers, suppliers, size);
+                lost |= left;
+                now |= picked;
+                ui.end_row();
+            }
+            name(ui, tr("Archived"));
+            let options =
+                [(Archived::No, tr("Not shown")), (Archived::Only, tr("Only them")), (Archived::Too, tr("Shown too"))];
+            now |= pickers::choices(ui, &mut criteria.archived, &options);
+            ui.end_row();
         });
-    // Above the dialog, whichever was clicked last.
-    if let Some(list) = list
-        && list.response.layer_id.order == ui.layer_id().order
-    {
-        ui.ctx().set_sublayer(ui.layer_id(), list.response.layer_id);
-    }
-    dialog.suggest &= open;
-    let picked = picked.map(|i| suggestions[i]);
-    if let Some(brand) = picked {
-        dialog.criteria.brand = brand.name.clone();
-        dialog.suggest = false;
-        dialog.highlight = None;
-    }
-    (lost, picked.is_some())
+    });
+    (now, lost)
 }
 
-/// The brands matching `typed`, without case or accents: those it starts,
-/// then those with a word it starts, then those holding it; the most used
-/// first in each. None for the very brand typed.
-fn suggestions<'a>(brands: &'a [Brand], typed: &str) -> Vec<&'a Brand> {
-    let typed = fold(typed.trim());
-    if typed.is_empty() {
-        return Vec::new();
-    }
-    let rank = |name: &str| {
-        let name = fold(name);
-        if name == typed {
-            Some(0)
-        } else if name.starts_with(&typed) {
-            Some(1)
-        } else if name.split(|c: char| !c.is_alphanumeric()).any(|word| word.starts_with(&typed)) {
-            Some(2)
-        } else {
-            name.contains(&typed).then_some(3)
-        }
+/// The order of the results. Gives whether it changed.
+fn order(ui: &mut egui::Ui, order: &mut Order) -> bool {
+    let label = |order: Order| match order {
+        Order::Name => tr("By name"),
+        Order::Newest => tr("Newest first"),
+        Order::Updated => tr("Last updated first"),
+        Order::Cheapest => tr("Cheapest first"),
+        Order::Dearest => tr("Dearest first"),
     };
-    let mut found: Vec<_> = brands.iter().filter_map(|brand| Some((rank(&brand.name)?, brand))).collect();
-    // Stable: the most used first within a rank, as the brands come.
-    found.sort_by_key(|(rank, _)| *rank);
-    if found.len() == 1 && found[0].0 == 0 {
-        return Vec::new();
-    }
-    found.into_iter().take(SUGGESTIONS).map(|(_, brand)| brand).collect()
-}
-
-/// `text` without case or accents, to compare names as people type them.
-fn fold(text: &str) -> String {
-    let mut folded = String::with_capacity(text.len());
-    for c in text.chars().flat_map(char::to_lowercase) {
-        match c {
-            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => folded.push('a'),
-            'ç' | 'ć' | 'č' => folded.push('c'),
-            'ď' | 'đ' => folded.push('d'),
-            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ė' | 'ę' | 'ě' => folded.push('e'),
-            'ì' | 'í' | 'î' | 'ï' | 'ī' | 'į' => folded.push('i'),
-            'ł' | 'ľ' => folded.push('l'),
-            'ñ' | 'ń' | 'ň' => folded.push('n'),
-            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ő' => folded.push('o'),
-            'ř' => folded.push('r'),
-            'ś' | 'š' | 'ş' => folded.push('s'),
-            'ť' | 'ţ' => folded.push('t'),
-            'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' => folded.push('u'),
-            'ý' | 'ÿ' => folded.push('y'),
-            'ź' | 'ż' | 'ž' => folded.push('z'),
-            'æ' => folded += "ae",
-            'œ' => folded += "oe",
-            'ß' => folded += "ss",
-            c => folded.push(c),
+    let mut changed = false;
+    egui::ComboBox::from_id_salt("order").selected_text(label(*order)).width(190.0).show_ui(ui, |ui| {
+        for option in Order::ALL {
+            changed |= ui.selectable_value(order, option, label(option)).clicked();
         }
-    }
-    folded
+    });
+    changed
 }
 
 /// A product of the list, all of it one big button: its picture, its name,
@@ -546,149 +635,4 @@ fn row(ui: &mut egui::Ui, product: &Product, thumbnails: &Thumbnails, separator:
         });
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// A price as typed: "12,50", "12.5", " 8 ".
-fn price(text: &str) -> Option<f64> {
-    text.trim().trim_end_matches('€').trim().replace(',', ".").parse().ok().filter(|p: &f64| *p >= 0.0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn typed_prices() {
-        assert_eq!(price("12,50"), Some(12.5));
-        assert_eq!(price(" 8 € "), Some(8.0));
-        assert_eq!(price(""), None);
-        assert_eq!(price("abc"), None);
-        assert_eq!(price("-3"), None);
-    }
-
-    #[test]
-    fn brand_suggestions() {
-        let brand = |id, name: &str| Brand { id, name: name.into(), products: 1 };
-        // As Odoo gives them: the most used first.
-        let brands = [
-            brand(1, "Petit Bateau"),
-            brand(2, "Bazou"),
-            brand(3, "Les Déglingos"),
-            brand(4, "Deglingos Mini"),
-            brand(5, "Little Dutch"),
-        ];
-        let names = |typed| suggestions(&brands, typed).iter().map(|b| b.id).collect::<Vec<_>>();
-        // Without case or accents; the names it starts first.
-        assert_eq!(names("DÉGL"), [4, 3]);
-        // Then a word it starts, then anywhere.
-        assert_eq!(names("ba"), [2, 1]);
-        assert_eq!(names("tch"), [5]);
-        assert_eq!(names("  "), Vec::<i64>::new());
-        assert_eq!(names("zz"), Vec::<i64>::new());
-        // Nothing left to suggest once the very brand is typed.
-        assert_eq!(names("bazou"), Vec::<i64>::new());
-        assert_eq!(fold("Œuvre Ça Straße"), "oeuvre ca strasse");
-    }
-
-    /// The brand field in a window of its own, fed `events`; gives what it
-    /// answered.
-    struct Field {
-        ctx: egui::Context,
-        dialog: Search,
-        brands: Vec<Brand>,
-    }
-
-    impl Field {
-        fn new() -> Field {
-            let brand = |id, name: &str| Brand { id, name: name.into(), products: 1 };
-            let brands = vec![brand(1, "Les Déglingos"), brand(2, "Deglingos Mini"), brand(3, "Bazou")];
-            let dialog = Search {
-                criteria: Criteria::default(),
-                min_price: String::new(),
-                max_price: String::new(),
-                code: None,
-                intro: None,
-                state: State::Idle,
-                focus: false,
-                suggest: false,
-                highlight: None,
-            };
-            let field = Field { ctx: egui::Context::default(), dialog, brands };
-            field.ctx.memory_mut(|m| m.request_focus(egui::Id::new("brand-field")));
-            field
-        }
-
-        fn frame(&mut self, events: Vec<egui::Event>) -> (bool, bool) {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(600.0, 400.0))),
-                events,
-                ..Default::default()
-            };
-            let mut answer = (false, false);
-            let mut output = self.ctx.run_ui(input, |ui| {
-                answer = brand_field(ui, &mut self.dialog, &self.brands, [200.0, 30.0]);
-            });
-            // No screen to draw on.
-            output.textures_delta.clear();
-            answer
-        }
-
-        /// The suggestions' list, where it is.
-        fn list(&self) -> Option<egui::Rect> {
-            self.ctx.memory(|m| m.area_rect(egui::Id::new("brand-field").with("suggestions")))
-        }
-    }
-
-    fn key(key: Key) -> egui::Event {
-        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
-    }
-
-    #[test]
-    fn picking_a_brand_with_the_keyboard() {
-        let mut field = Field::new();
-        field.frame(vec![]);
-        field.frame(vec![egui::Event::Text("DÉG".into())]);
-        assert!(field.dialog.suggest);
-        field.frame(vec![key(Key::ArrowDown)]);
-        field.frame(vec![key(Key::ArrowDown)]);
-        assert_eq!(field.dialog.highlight, Some(1));
-        // Enter: that brand, and the search.
-        assert_eq!(field.frame(vec![key(Key::Enter)]), (true, true));
-        assert_eq!(field.dialog.criteria.brand, "Les Déglingos");
-        assert!(!field.dialog.suggest);
-    }
-
-    #[test]
-    fn picking_a_brand_with_a_click() {
-        let mut field = Field::new();
-        field.frame(vec![]);
-        field.frame(vec![egui::Event::Text("ba".into())]);
-        field.frame(vec![]);
-        let at = field.list().expect("the suggestions are shown").left_top() + Vec2::new(30.0, 20.0);
-        let button = |pressed| egui::Event::PointerButton {
-            pos: at,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        field.frame(vec![egui::Event::PointerMoved(at)]);
-        // Pressed: the field lets the keyboard go, the list stays.
-        field.frame(vec![button(true)]);
-        assert!(field.list().is_some() && field.dialog.suggest);
-        let (_, picked) = field.frame(vec![button(false)]);
-        assert!(picked);
-        assert_eq!(field.dialog.criteria.brand, "Bazou");
-    }
-
-    #[test]
-    fn escape_closes_the_suggestions_only() {
-        let mut field = Field::new();
-        field.frame(vec![]);
-        field.frame(vec![egui::Event::Text("de".into())]);
-        field.frame(vec![key(Key::Escape)]);
-        assert!(!field.dialog.suggest);
-        // The dialog does not see it: it stays open.
-        assert!(!field.ctx.input(|i| i.key_pressed(Key::Escape)));
-        assert_eq!(field.dialog.criteria.brand, "de");
-    }
 }
