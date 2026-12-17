@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
+use crate::own_barcode::{Refused, Scheme};
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -20,7 +22,7 @@ pub struct Config {
     pub label: LabelConfig,
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OdooConfig {
     /// Base address, e.g. `https://www.example.com`.
@@ -31,6 +33,24 @@ pub struct OdooConfig {
     pub api_key: String,
     /// Language of the product names, e.g. `fr_BE`. Empty: the user's own.
     pub lang: String,
+    /// Start of the barcodes Krakiteque makes for the shop's products:
+    /// digits for standard EAN-13 codes ("045"), letters for the shop's own
+    /// ("SHOP"); see `own_barcode`. Empty: it makes none.
+    pub barcode_prefix: String,
+}
+
+impl Default for OdooConfig {
+    fn default() -> Self {
+        OdooConfig {
+            url: String::new(),
+            database: String::new(),
+            api_key: String::new(),
+            lang: String::new(),
+            // Standard EAN-13 codes of GS1's in-company range, one that
+            // Odoo's default nomenclature leaves free.
+            barcode_prefix: "045".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -91,6 +111,11 @@ impl Default for LabelConfig {
 impl OdooConfig {
     pub fn is_complete(&self) -> bool {
         !self.url.trim().is_empty() && !self.api_key.trim().is_empty()
+    }
+
+    /// The kind of barcodes the prefix asks for.
+    pub fn barcodes(&self) -> Result<Scheme, Refused> {
+        Scheme::of(&self.barcode_prefix)
     }
 }
 

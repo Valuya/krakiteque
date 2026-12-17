@@ -175,6 +175,72 @@ const FRENCH: &[(&str, &str)] = &[
     ("maybe changed, check in Odoo", "peut-être modifié, vérifiez dans Odoo"),
     ("no warehouse in Odoo", "aucun entrepôt dans Odoo"),
     ("product not found", "produit introuvable"),
+    // Product search, barcodes
+    (
+        "Start of the barcodes Krakiteque makes: digits for standard EAN-13 codes (040, 045 to 049), letters for the shop's own (SHOP)",
+        "Début des codes-barres que Krakiteque crée : des chiffres pour des EAN-13 standard (040, 045 à 049), des lettres pour ceux du magasin (SHOP)",
+    ),
+    (
+        "The barcode prefix takes letters and digits only.",
+        "Le préfixe des codes-barres ne prend que des lettres et des chiffres.",
+    ),
+    (
+        "A prefix of digits must start with 040 or 045 to 049, with 6 digits at most.",
+        "Un préfixe en chiffres doit commencer par 040 ou 045 à 049, 6 chiffres au plus.",
+    ),
+    ("No barcode number left for this prefix.", "Plus de numéro de code-barres libre pour ce préfixe."),
+    ("See Settings, Odoo section.", "Voir Réglages, section Odoo."),
+    ("a standard EAN-13, like", "un EAN-13 standard, comme"),
+    ("one of the shop's own, like", "un du magasin, comme"),
+    ("Krakiteque gives it a new one:", "Krakiteque lui en donne un nouveau :"),
+    ("e.g.", "par ex."),
+    ("No barcodes made.", "Aucun code-barres créé."),
+    ("Search", "Rechercher"),
+    ("Search for the product by name", "Chercher le produit par son nom"),
+    ("Search by name", "Chercher par nom"),
+    (
+        "Find a product by its name, brand, reference, category or price",
+        "Trouver un produit par son nom, sa marque, sa référence, sa catégorie ou son prix",
+    ),
+    ("Barcode prefix", "Préfixe des codes-barres"),
+    ("which one is it?", "lequel est-ce ?"),
+    ("No product has the code", "Aucun produit n'a le code"),
+    ("Is it one of these?", "Est-ce l'un de ceux-ci ?"),
+    ("Find a product", "Trouver un produit"),
+    ("Words of the name, brand, reference or barcode", "Mots du nom, de la marque, de la référence ou du code-barres"),
+    ("Brand", "Marque"),
+    ("Reference", "Référence"),
+    ("Category", "Catégorie"),
+    ("All categories", "Toutes les catégories"),
+    ("Price", "Prix"),
+    ("from", "de"),
+    ("to", "à"),
+    ("Only products without a barcode", "Seulement les produits sans code-barres"),
+    ("Type a few words, then Enter.", "Tapez quelques mots, puis Entrée."),
+    ("Searching…", "Recherche…"),
+    ("No product found.", "Aucun produit trouvé."),
+    ("Products", "Produits"),
+    ("add words to narrow the list.", "ajoutez des mots pour affiner la liste."),
+    ("click the right one.", "cliquez sur le bon."),
+    ("no barcode", "pas de code-barres"),
+    ("No barcode: a scan cannot find this product.", "Pas de code-barres : un scan ne peut pas trouver ce produit."),
+    ("Generate a barcode", "Générer un code-barres"),
+    ("New barcode…", "Nouveau code-barres…"),
+    ("Replace the barcode, or add another one", "Remplacer le code-barres, ou en ajouter un autre"),
+    ("Barcode", "Code-barres"),
+    ("New barcode, saved in Odoo:", "Nouveau code-barres, enregistré dans Odoo :"),
+    (
+        "The label on show has it: print it and stick it on the product.",
+        "L'étiquette affichée le porte : imprimez-la et collez-la sur le produit.",
+    ),
+    ("This product has no barcode.", "Ce produit n'a pas de code-barres."),
+    ("Barcode now:", "Code-barres actuel :"),
+    ("Add a second barcode", "Ajouter un deuxième code-barres"),
+    ("Both barcodes will find the product.", "Les deux codes-barres trouveront le produit."),
+    ("Replace the barcode", "Remplacer le code-barres"),
+    ("The old barcode will no longer find the product.", "L'ancien code-barres ne trouvera plus le produit."),
+    ("Saving in Odoo…", "Enregistrement dans Odoo…"),
+    ("No barcode prefix in the settings.", "Pas de préfixe de code-barres dans les réglages."),
 ];
 
 pub fn french() -> bool {
@@ -209,12 +275,22 @@ mod tests {
     }
 
     #[test]
+    fn refused_prefixes_are_translated() {
+        use crate::own_barcode::Refused;
+        for refused in [Refused::Empty, Refused::Characters, Refused::Digits] {
+            assert!(FRENCH.iter().any(|(english, _)| *english == refused.text()), "{}", refused.text());
+        }
+    }
+
+    #[test]
     fn every_text_of_the_code_is_translated() {
         let sources = [
             include_str!("app.rs"),
             include_str!("odoo.rs"),
             include_str!("journal.rs"),
             include_str!("printer/mod.rs"),
+            include_str!("app/search.rs"),
+            include_str!("app/new_barcode.rs"),
         ];
         for source in sources {
             for (_, rest) in source.match_indices("tr(\"").map(|(i, _)| source.split_at(i + 4)) {
