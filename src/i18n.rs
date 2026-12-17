@@ -210,6 +210,7 @@ const FRENCH: &[(&str, &str)] = &[
     ("Find a product", "Trouver un produit"),
     ("Words of the name, brand, reference or barcode", "Mots du nom, de la marque, de la référence ou du code-barres"),
     ("Brand", "Marque"),
+    ("Type, then pick", "Tapez, puis choisissez"),
     ("Reference", "Référence"),
     ("Category", "Catégorie"),
     ("All categories", "Toutes les catégories"),

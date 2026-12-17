@@ -3,18 +3,36 @@
 //! scanning it would have done.
 
 use eframe::egui::{
-    self, Align, Button, Color32, CornerRadius, FontId, Frame, Key, Label, Layout, Margin, RichText, Sense, Stroke,
-    StrokeKind, TextEdit, UiBuilder, Vec2,
+    self, Align, Button, Color32, CornerRadius, FontId, Frame, Key, Label, Layout, Margin, Modifiers, Popup,
+    PopupCloseBehavior, RichText, Sense, Stroke, StrokeKind, TextEdit, UiBuilder, Vec2,
 };
 
 use super::PAGE;
 use super::thumbnails::{Thumb, Thumbnails};
 use super::{AMBER, AMBER_BG, App, CARD, Event, INK, Job, LINE, MUTED, NAVY, OLIVE, RED, TEAL, bold, card};
 use crate::i18n::tr;
-use crate::odoo::{Criteria, Found, Product};
+use crate::odoo::{Brand, Client, Criteria, Found, Product};
 
 /// Products listed at most: past that, more words narrow the list.
 pub const RESULTS: usize = 40;
+
+/// Brands suggested at most under the brand field.
+const SUGGESTIONS: usize = 8;
+
+/// What the dialog's criteria choose from, read once.
+pub struct Lists {
+    pub categories: Vec<(i64, String)>,
+    /// The brands in use; `None` where products have no brand.
+    pub brands: Option<Vec<Brand>>,
+}
+
+/// Reads the lists (the worker's side).
+pub(super) fn lists(client: &mut Client) -> Result<Lists, String> {
+    let categories = client.categories().map_err(|e| format!("{e:#}"))?;
+    // Without the brands, the brand field still searches by name.
+    let brands = client.brands().unwrap_or_else(|_| client.brand_field().map(|_| Vec::new()));
+    Ok(Lists { categories, brands })
+}
 
 pub struct Search {
     criteria: Criteria,
@@ -28,6 +46,10 @@ pub struct Search {
     state: State,
     /// Put the keyboard in the words' field, once.
     focus: bool,
+    /// Brands are suggested under the brand field.
+    suggest: bool,
+    /// The suggestion the arrow keys are on.
+    highlight: Option<usize>,
 }
 
 enum State {
@@ -64,6 +86,8 @@ impl App {
                 None => State::Idle,
             },
             focus: true,
+            suggest: false,
+            highlight: None,
         };
         if searching {
             dialog.state = State::Searching;
@@ -111,11 +135,20 @@ impl App {
                     };
                 }
             }
-            Event::Categories(Ok(categories)) => self.categories = Some(categories),
+            Event::Categories(Ok(lists)) => self.categories = Some(lists),
             // Without the list, the dialog does without categories.
             Event::Categories(Err(_)) => {}
             Event::BarcodeMade(result) => self.barcode_made(result),
             _ => {}
+        }
+    }
+
+    /// Debug aid: `typed` in the brand field, its suggestions shown.
+    pub(super) fn type_brand(&mut self, typed: String) {
+        if let Some(dialog) = &mut self.search {
+            dialog.criteria.brand = typed;
+            dialog.suggest = true;
+            dialog.focus = false;
         }
     }
 
@@ -135,9 +168,9 @@ impl App {
         let width = (ctx.content_rect().width() - 2.0 * 24.0 - 40.0).clamp(320.0, 760.0);
         let height = (ctx.content_rect().height() - 430.0).max(160.0);
         let separator = self.cfg.label.decimal_separator.clone();
-        let (categories, has_brand) = match &self.categories {
-            Some((categories, brand)) => (categories.as_slice(), *brand),
-            None => (&[][..], true),
+        let (categories, brands) = match &self.categories {
+            Some(lists) => (lists.categories.as_slice(), lists.brands.as_deref()),
+            None => (&[][..], None),
         };
         egui::Modal::new(egui::Id::new("search")).frame(card(CARD, LINE).inner_margin(Margin::same(22))).show(
             ctx,
@@ -174,9 +207,11 @@ impl App {
                 enter |= words.lost_focus();
                 egui::Grid::new("criteria").num_columns(4).spacing([10.0, 8.0]).show(ui, |ui| {
                     let field = [(width - 220.0) / 2.0, 30.0];
-                    if has_brand {
+                    if let Some(brands) = brands {
                         ui.label(RichText::new(tr("Brand")).color(MUTED));
-                        enter |= ui.add_sized(field, TextEdit::singleline(&mut dialog.criteria.brand)).lost_focus();
+                        let (lost, picked) = brand_field(ui, dialog, brands, field);
+                        enter |= lost;
+                        search |= picked;
                     }
                     ui.label(RichText::new(tr("Reference")).color(MUTED));
                     enter |= ui.add_sized(field, TextEdit::singleline(&mut dialog.criteria.reference)).lost_focus();
@@ -276,6 +311,9 @@ impl App {
             },
         );
         if search {
+            // A brand by its name: the very one, when the dialog knows it.
+            let typed = fold(dialog.criteria.brand.trim());
+            dialog.criteria.brand_id = brands.unwrap_or_default().iter().find(|b| fold(&b.name) == typed).map(|b| b.id);
             dialog.criteria.min_price = price(&dialog.min_price);
             dialog.criteria.max_price = price(&dialog.max_price);
             dialog.state = State::Searching;
@@ -306,6 +344,141 @@ impl App {
         let job = Job::Pick { product, code, print: self.cfg.auto_print, add: self.add_stock };
         self.send(job, self.cfg.clone(), Some(busy));
     }
+}
+
+/// The brand field, suggesting the brands that match what is typed. Gives
+/// whether it lost the keyboard (Enter searches), and whether a brand was
+/// picked (it searches at once).
+fn brand_field(ui: &mut egui::Ui, dialog: &mut Search, brands: &[Brand], size: [f32; 2]) -> (bool, bool) {
+    let id = egui::Id::new("brand-field");
+    let suggestions = suggestions(brands, &dialog.criteria.brand);
+    let shown = dialog.suggest && !suggestions.is_empty();
+    let mut picked = None;
+    // Escape closes the list, not the dialog.
+    if shown && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        dialog.suggest = false;
+    }
+    // The keys that move through the list, taken before the field sees them.
+    if shown && ui.memory(|m| m.has_focus(id)) {
+        let (down, up) = ui.input_mut(|i| {
+            (i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::ArrowUp))
+        });
+        let last = suggestions.len() - 1;
+        if down {
+            dialog.highlight = Some(dialog.highlight.map_or(0, |i| (i + 1).min(last)));
+        }
+        if up {
+            dialog.highlight = dialog.highlight.and_then(|i| i.checked_sub(1));
+        }
+    }
+    let response =
+        ui.add_sized(size, TextEdit::singleline(&mut dialog.criteria.brand).id(id).hint_text(tr("Type, then pick")));
+    if response.changed() {
+        dialog.suggest = true;
+        dialog.highlight = None;
+    }
+    // Those of the text as it is now.
+    let suggestions = self::suggestions(brands, &dialog.criteria.brand);
+    let lost = response.lost_focus();
+    if lost {
+        let (enter, tab) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Tab)));
+        if enter {
+            picked = dialog.highlight.filter(|_| shown);
+        }
+        // Left with the keyboard. Left with a click: the list takes it, or
+        // closes, clicked outside.
+        if enter || tab {
+            dialog.suggest = false;
+        }
+    }
+    let mut open = dialog.suggest && !suggestions.is_empty();
+    let list = Popup::from_response(&response)
+        .id(id.with("suggestions"))
+        .open_bool(&mut open)
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .width(size[0])
+        .show(|ui| {
+            ui.set_min_width(size[0] - 12.0);
+            for (i, brand) in suggestions.iter().enumerate() {
+                let text = RichText::new(&brand.name).size(16.0);
+                let button = Button::selectable(dialog.highlight == Some(i), text)
+                    .min_size(Vec2::new(ui.available_width(), 32.0));
+                if ui.add(button).clicked() {
+                    picked = Some(i);
+                }
+            }
+        });
+    // Above the dialog, whichever was clicked last.
+    if let Some(list) = list
+        && list.response.layer_id.order == ui.layer_id().order
+    {
+        ui.ctx().set_sublayer(ui.layer_id(), list.response.layer_id);
+    }
+    dialog.suggest &= open;
+    let picked = picked.map(|i| suggestions[i]);
+    if let Some(brand) = picked {
+        dialog.criteria.brand = brand.name.clone();
+        dialog.suggest = false;
+        dialog.highlight = None;
+    }
+    (lost, picked.is_some())
+}
+
+/// The brands matching `typed`, without case or accents: those it starts,
+/// then those with a word it starts, then those holding it; the most used
+/// first in each. None for the very brand typed.
+fn suggestions<'a>(brands: &'a [Brand], typed: &str) -> Vec<&'a Brand> {
+    let typed = fold(typed.trim());
+    if typed.is_empty() {
+        return Vec::new();
+    }
+    let rank = |name: &str| {
+        let name = fold(name);
+        if name == typed {
+            Some(0)
+        } else if name.starts_with(&typed) {
+            Some(1)
+        } else if name.split(|c: char| !c.is_alphanumeric()).any(|word| word.starts_with(&typed)) {
+            Some(2)
+        } else {
+            name.contains(&typed).then_some(3)
+        }
+    };
+    let mut found: Vec<_> = brands.iter().filter_map(|brand| Some((rank(&brand.name)?, brand))).collect();
+    // Stable: the most used first within a rank, as the brands come.
+    found.sort_by_key(|(rank, _)| *rank);
+    if found.len() == 1 && found[0].0 == 0 {
+        return Vec::new();
+    }
+    found.into_iter().take(SUGGESTIONS).map(|(_, brand)| brand).collect()
+}
+
+/// `text` without case or accents, to compare names as people type them.
+fn fold(text: &str) -> String {
+    let mut folded = String::with_capacity(text.len());
+    for c in text.chars().flat_map(char::to_lowercase) {
+        match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => folded.push('a'),
+            'ç' | 'ć' | 'č' => folded.push('c'),
+            'ď' | 'đ' => folded.push('d'),
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ė' | 'ę' | 'ě' => folded.push('e'),
+            'ì' | 'í' | 'î' | 'ï' | 'ī' | 'į' => folded.push('i'),
+            'ł' | 'ľ' => folded.push('l'),
+            'ñ' | 'ń' | 'ň' => folded.push('n'),
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ő' => folded.push('o'),
+            'ř' => folded.push('r'),
+            'ś' | 'š' | 'ş' => folded.push('s'),
+            'ť' | 'ţ' => folded.push('t'),
+            'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' => folded.push('u'),
+            'ý' | 'ÿ' => folded.push('y'),
+            'ź' | 'ż' | 'ž' => folded.push('z'),
+            'æ' => folded += "ae",
+            'œ' => folded += "oe",
+            'ß' => folded += "ss",
+            c => folded.push(c),
+        }
+    }
+    folded
 }
 
 /// A product of the list, all of it one big button: its picture, its name,
@@ -391,5 +564,131 @@ mod tests {
         assert_eq!(price(""), None);
         assert_eq!(price("abc"), None);
         assert_eq!(price("-3"), None);
+    }
+
+    #[test]
+    fn brand_suggestions() {
+        let brand = |id, name: &str| Brand { id, name: name.into(), products: 1 };
+        // As Odoo gives them: the most used first.
+        let brands = [
+            brand(1, "Petit Bateau"),
+            brand(2, "Bazou"),
+            brand(3, "Les Déglingos"),
+            brand(4, "Deglingos Mini"),
+            brand(5, "Little Dutch"),
+        ];
+        let names = |typed| suggestions(&brands, typed).iter().map(|b| b.id).collect::<Vec<_>>();
+        // Without case or accents; the names it starts first.
+        assert_eq!(names("DÉGL"), [4, 3]);
+        // Then a word it starts, then anywhere.
+        assert_eq!(names("ba"), [2, 1]);
+        assert_eq!(names("tch"), [5]);
+        assert_eq!(names("  "), Vec::<i64>::new());
+        assert_eq!(names("zz"), Vec::<i64>::new());
+        // Nothing left to suggest once the very brand is typed.
+        assert_eq!(names("bazou"), Vec::<i64>::new());
+        assert_eq!(fold("Œuvre Ça Straße"), "oeuvre ca strasse");
+    }
+
+    /// The brand field in a window of its own, fed `events`; gives what it
+    /// answered.
+    struct Field {
+        ctx: egui::Context,
+        dialog: Search,
+        brands: Vec<Brand>,
+    }
+
+    impl Field {
+        fn new() -> Field {
+            let brand = |id, name: &str| Brand { id, name: name.into(), products: 1 };
+            let brands = vec![brand(1, "Les Déglingos"), brand(2, "Deglingos Mini"), brand(3, "Bazou")];
+            let dialog = Search {
+                criteria: Criteria::default(),
+                min_price: String::new(),
+                max_price: String::new(),
+                code: None,
+                intro: None,
+                state: State::Idle,
+                focus: false,
+                suggest: false,
+                highlight: None,
+            };
+            let field = Field { ctx: egui::Context::default(), dialog, brands };
+            field.ctx.memory_mut(|m| m.request_focus(egui::Id::new("brand-field")));
+            field
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> (bool, bool) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(600.0, 400.0))),
+                events,
+                ..Default::default()
+            };
+            let mut answer = (false, false);
+            let mut output = self.ctx.run_ui(input, |ui| {
+                answer = brand_field(ui, &mut self.dialog, &self.brands, [200.0, 30.0]);
+            });
+            // No screen to draw on.
+            output.textures_delta.clear();
+            answer
+        }
+
+        /// The suggestions' list, where it is.
+        fn list(&self) -> Option<egui::Rect> {
+            self.ctx.memory(|m| m.area_rect(egui::Id::new("brand-field").with("suggestions")))
+        }
+    }
+
+    fn key(key: Key) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
+    }
+
+    #[test]
+    fn picking_a_brand_with_the_keyboard() {
+        let mut field = Field::new();
+        field.frame(vec![]);
+        field.frame(vec![egui::Event::Text("DÉG".into())]);
+        assert!(field.dialog.suggest);
+        field.frame(vec![key(Key::ArrowDown)]);
+        field.frame(vec![key(Key::ArrowDown)]);
+        assert_eq!(field.dialog.highlight, Some(1));
+        // Enter: that brand, and the search.
+        assert_eq!(field.frame(vec![key(Key::Enter)]), (true, true));
+        assert_eq!(field.dialog.criteria.brand, "Les Déglingos");
+        assert!(!field.dialog.suggest);
+    }
+
+    #[test]
+    fn picking_a_brand_with_a_click() {
+        let mut field = Field::new();
+        field.frame(vec![]);
+        field.frame(vec![egui::Event::Text("ba".into())]);
+        field.frame(vec![]);
+        let at = field.list().expect("the suggestions are shown").left_top() + Vec2::new(30.0, 20.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        field.frame(vec![egui::Event::PointerMoved(at)]);
+        // Pressed: the field lets the keyboard go, the list stays.
+        field.frame(vec![button(true)]);
+        assert!(field.list().is_some() && field.dialog.suggest);
+        let (_, picked) = field.frame(vec![button(false)]);
+        assert!(picked);
+        assert_eq!(field.dialog.criteria.brand, "Bazou");
+    }
+
+    #[test]
+    fn escape_closes_the_suggestions_only() {
+        let mut field = Field::new();
+        field.frame(vec![]);
+        field.frame(vec![egui::Event::Text("de".into())]);
+        field.frame(vec![key(Key::Escape)]);
+        assert!(!field.dialog.suggest);
+        // The dialog does not see it: it stays open.
+        assert!(!field.ctx.input(|i| i.key_pressed(Key::Escape)));
+        assert_eq!(field.dialog.criteria.brand, "de");
     }
 }
