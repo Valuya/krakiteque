@@ -2,6 +2,10 @@
 //! keyboard, the label that was just printed in plain sight, colours that say
 //! at a glance whether it worked, and the settings out of the way.
 
+mod new_barcode;
+mod search;
+mod thumbnails;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -16,7 +20,7 @@ use crate::fun;
 use crate::i18n::{labels, tr};
 use crate::journal::{self, Fix};
 use crate::label::{self, Artwork, Bitmap, FunLabel, LabelData};
-use crate::odoo::Client;
+use crate::odoo::{self, Client, Product};
 use crate::printer::{self, Paper};
 use crate::station::{self, Item, Lookup};
 
@@ -68,6 +72,20 @@ enum Job {
         entry: journal::Entry,
         delta: f64,
     },
+    /// A product picked from a list: as if `code` had found it.
+    Pick {
+        product: Product,
+        code: String,
+        print: bool,
+        add: bool,
+    },
+    Search(odoo::Criteria),
+    /// The categories, and whether products have a brand.
+    Categories,
+    NewBarcode {
+        product_id: i64,
+        kind: odoo::NewBarcode,
+    },
     Print(LabelData),
     TestPrint,
     Check,
@@ -84,6 +102,19 @@ enum Event {
     },
     AdjustFailed(String),
     Found(LabelData),
+    /// No product has the code: none either by name.
+    Unknown(String),
+    /// Products to choose from: those of the scanned `code` (`ambiguous`),
+    /// or those with it in their name, `total` in all.
+    Choose {
+        code: String,
+        products: Vec<Product>,
+        total: u64,
+        ambiguous: bool,
+    },
+    Searched(Result<odoo::Found, String>),
+    Categories(Result<(Vec<(i64, String)>, bool), String>),
+    BarcodeMade(Result<String, String>),
     Printed(LabelData, u32),
     PrintFailed(LabelData, String),
     /// The printer, and what was asked of its driver.
@@ -165,6 +196,10 @@ enum Action {
     Fix(Vec<usize>, Fix),
     /// Opens the journal on this product.
     ShowInJournal(i64),
+    /// Opens the search dialog on these words.
+    Search(String),
+    /// Opens the new-barcode dialog for this product.
+    NewBarcode(i64, LabelData),
 }
 
 struct App {
@@ -203,6 +238,15 @@ struct App {
     journal_focus: Option<i64>,
     /// Go to the focused product's page, once.
     journal_jump: bool,
+    /// The search dialog, while it is open.
+    search: Option<search::Search>,
+    /// The product categories and whether products have a brand, once known.
+    categories: Option<(Vec<(i64, String)>, bool)>,
+    /// The code last scanned, when no product has it.
+    unknown: Option<String>,
+    /// The new-barcode dialog, while it is open.
+    new_barcode: Option<new_barcode::NewBarcodeDialog>,
+    thumbnails: thumbnails::Thumbnails,
     jobs: Sender<(Job, Config)>,
     events: Receiver<Event>,
     /// Debug aid: KRAKITEQUE_SNAPSHOT=file.png saves a picture of the
@@ -229,17 +273,25 @@ fn worker(jobs: Receiver<(Job, Config)>, events: Sender<Event>, ctx: egui::Conte
 fn handle(job: Job, cfg: &Config, client: &mut Client) -> Vec<Event> {
     let event = match job {
         Job::Scan { code, print, add } => match station::lookup(client, cfg, &code) {
-            Ok(Lookup::Found(data, item)) => {
-                let stock = Event::Stock(scanned(client, &data, &item, &code, f64::from(cfg.copies), add));
-                let label = if print { print_label(data, cfg) } else { Event::Found(data) };
-                return vec![stock, label];
+            Ok(Lookup::Found(data, item)) => return found(client, cfg, data, item, &code, print, add),
+            Ok(Lookup::NotFound) => Event::Unknown(code),
+            Ok(Lookup::Ambiguous(products)) => {
+                Event::Choose { code, total: products.len() as u64, products, ambiguous: true }
             }
-            Ok(Lookup::NotFound) => Event::Problem(format!("{} — {code}", tr("Unknown product"))),
-            Ok(Lookup::Ambiguous(names)) => {
-                Event::Problem(format!("{} {code} : {}", tr("Several products have the reference"), names.join(" · ")))
-            }
+            Ok(Lookup::Candidates(products, total)) => Event::Choose { code, products, total, ambiguous: false },
             Err(e) => Event::Problem(format!("{e:#}")),
         },
+        Job::Pick { product, code, print, add } => {
+            let (data, item) = station::chosen(client, cfg, &product);
+            return found(client, cfg, data, item, &code, print, add);
+        }
+        Job::Search(criteria) => {
+            Event::Searched(client.search(&criteria, search::RESULTS).map_err(|e| format!("{e:#}")))
+        }
+        Job::Categories => {
+            Event::Categories(client.categories().map(|c| (c, client.has_brand())).map_err(|e| format!("{e:#}")))
+        }
+        Job::NewBarcode { product_id, kind } => return new_barcode::make(client, cfg, product_id, kind),
         Job::Adjust { sources, mut entry, delta } => match client.adjust(entry.product_id, delta) {
             Ok((before, _)) => {
                 entry.time = journal::Entry::now();
@@ -264,6 +316,21 @@ fn handle(job: Job, cfg: &Config, client: &mut Client) -> Vec<Event> {
         },
     };
     vec![event]
+}
+
+/// A scan that found its product: the journal's line, then the label.
+fn found(
+    client: &mut Client,
+    cfg: &Config,
+    data: LabelData,
+    item: Item,
+    code: &str,
+    print: bool,
+    add: bool,
+) -> Vec<Event> {
+    let stock = Event::Stock(scanned(client, &data, &item, code, f64::from(cfg.copies), add));
+    let label = if print { print_label(data, cfg) } else { Event::Found(data) };
+    vec![stock, label]
 }
 
 /// The journal line of a scan, after adding to the stock when asked.
@@ -341,6 +408,11 @@ impl App {
             journal_page: 0,
             journal_focus: None,
             journal_jump: false,
+            search: None,
+            categories: None,
+            unknown: None,
+            new_barcode: None,
+            thumbnails: thumbnails::Thumbnails::new(&cc.egui_ctx),
             jobs,
             events,
             snapshot: std::env::var_os("KRAKITEQUE_SNAPSHOT").map(Into::into),
@@ -350,6 +422,10 @@ impl App {
         if let Ok(code) = std::env::var("KRAKITEQUE_SCAN") {
             app.scan = code;
             app.submit_scan();
+        }
+        // Debug aid: open the search dialog on these words.
+        if let Ok(words) = std::env::var("KRAKITEQUE_SEARCH") {
+            app.open_search(words, None);
         }
         // Debug aid: open the fun-label dialog, with this drawing picked
         // (a number, from 1) and this name.
@@ -475,6 +551,7 @@ impl App {
                         };
                     }
                 }
+                Event::Searched(_) | Event::Categories(_) | Event::BarcodeMade(_) => self.dialog_event(event),
                 Event::FunPrinted | Event::FunFailed(_) => {
                     let failed = matches!(event, Event::FunFailed(_));
                     if failed {
@@ -488,7 +565,8 @@ impl App {
                     }
                 }
                 other => {
-                    if matches!(other, Event::Printed(..) | Event::PrintFailed(..) | Event::Problem(_)) {
+                    let ended = matches!(other, Event::Problem(_) | Event::Unknown(_) | Event::Choose { .. });
+                    if ended || matches!(other, Event::Printed(..) | Event::PrintFailed(..)) {
                         self.queued = self.queued.saturating_sub(1);
                     }
                     self.busy = if self.queued > 0 { Some(self.printing_text()) } else { None };
@@ -562,9 +640,23 @@ impl App {
                 printer::alert();
                 self.shown = None;
                 self.current = None;
+                self.unknown = None;
                 self.outcome = Outcome::Failed(message);
             }
-            Event::Checked(_) | Event::FunPrinted | Event::FunFailed(_) => {}
+            Event::Unknown(code) => {
+                printer::alert();
+                self.shown = None;
+                self.current = None;
+                self.outcome = Outcome::Failed(format!("{} — {code}", tr("Unknown product")));
+                self.unknown = Some(code);
+            }
+            Event::Choose { code, products, total, ambiguous } => self.choose(code, products, total, ambiguous),
+            Event::Checked(_)
+            | Event::FunPrinted
+            | Event::FunFailed(_)
+            | Event::Searched(_)
+            | Event::Categories(_)
+            | Event::BarcodeMade(_) => {}
         }
     }
 
@@ -773,12 +865,15 @@ impl App {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(bold(tr("Scan a product"), 18.0).color(NAVY));
-                if let Some(text) = &self.busy {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if search::button(ui) {
+                        self.open_search(String::new(), None);
+                    }
+                    if let Some(text) = &self.busy {
                         ui.label(RichText::new(text).color(MUTED));
                         ui.add(egui::Spinner::new().size(16.0).color(TEAL));
-                    });
-                }
+                    }
+                });
             });
             ui.add_space(4.0);
             let edit = ui.add(
@@ -792,7 +887,7 @@ impl App {
                 self.submit_scan();
             }
             // Keep the field ready for the scanner whatever was clicked last.
-            if self.settings.is_none() && self.fun.is_none() {
+            if self.settings.is_none() && self.fun.is_none() && self.search.is_none() && self.new_barcode.is_none() {
                 edit.request_focus();
             }
 
@@ -908,6 +1003,11 @@ impl App {
                 }
                 Outcome::Failed(message) => {
                     ui.label(bold(&format!("✖  {message}"), 18.0).color(RED));
+                    if let Some(code) = &self.unknown
+                        && primary(ui, &format!("🔍  {}", tr("Search for the product by name"))).clicked()
+                    {
+                        action = Some(Action::Search(code.clone()));
+                    }
                 }
                 Outcome::Printed(copies) => {
                     ui.horizontal(|ui| {
@@ -952,6 +1052,7 @@ impl App {
             if let Some((data, _)) = &self.shown {
                 self.stock_banner(ui, &data.name.clone(), &mut action);
             }
+            self.barcode_warning(ui, &mut action);
             if let Some((data, texture)) = &self.shown {
                 ui.add_space(10.0);
                 ui.vertical_centered(|ui| {
@@ -983,6 +1084,7 @@ impl App {
                                 }
                             },
                         );
+                        new_barcode::button(ui, data, line.product_id, &mut action);
                     }
                 });
             }
@@ -1239,6 +1341,8 @@ impl App {
                 self.journal_focus = Some(product);
                 self.journal_jump = true;
             }
+            Some(Action::Search(words)) => self.open_search(words, None),
+            Some(Action::NewBarcode(product_id, data)) => self.open_new_barcode(product_id, data),
             None => {}
         }
     }
@@ -1273,6 +1377,10 @@ impl App {
                     ui.end_row();
                     ui.label(tr("Database (optional)"));
                     ui.add_sized(FIELD, TextEdit::singleline(&mut settings.odoo.database));
+                    ui.end_row();
+                    ui.label(tr("Barcode prefix"));
+                    ui.add_sized(FIELD, TextEdit::singleline(&mut settings.odoo.barcode_prefix).char_limit(10))
+                        .on_hover_text(tr("Start of the barcodes Krakiteque makes for the shop's products, e.g. SHOP"));
                     ui.end_row();
                 });
                 ui.add_space(4.0);
@@ -1430,7 +1538,11 @@ impl App {
                 eprintln!("krakiteque: snapshot: {e:#}");
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if ui.input(|i| i.time) >= 4.0 && self.busy.is_none() && self.adjusting.is_none() {
+        } else if ui.input(|i| i.time) >= 4.0
+            && self.busy.is_none()
+            && self.adjusting.is_none()
+            && !self.dialog_working()
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
@@ -1523,6 +1635,8 @@ impl eframe::App for App {
         self.settings_dialog(&ctx);
         self.fun_dialog(&ctx);
         self.journal_dialog(&ctx);
+        self.search_dialog(&ctx);
+        self.new_barcode_dialog(&ctx);
         self.refresh_paper(false);
         self.snapshot_step(ui);
         if self.cfg != self.saved {

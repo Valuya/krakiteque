@@ -31,6 +31,9 @@ pub struct OdooConfig {
     pub api_key: String,
     /// Language of the product names, e.g. `fr_BE`. Empty: the user's own.
     pub lang: String,
+    /// Start of the barcodes Krakiteque makes for the shop's products
+    /// (prefix, number, "X", check digits). Empty: it makes none.
+    pub barcode_prefix: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -91,6 +94,13 @@ impl Default for LabelConfig {
 impl OdooConfig {
     pub fn is_complete(&self) -> bool {
         !self.url.trim().is_empty() && !self.api_key.trim().is_empty()
+    }
+
+    /// The barcode prefix as it can be used: letters and digits, in capitals.
+    pub fn prefix(&self) -> Option<String> {
+        let prefix = self.barcode_prefix.trim().to_uppercase();
+        let usable = !prefix.is_empty() && prefix.len() <= 10 && prefix.bytes().all(|b| b.is_ascii_alphanumeric());
+        usable.then_some(prefix)
     }
 }
 

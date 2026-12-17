@@ -3,8 +3,10 @@
 Scan a product, its label comes out of the label printer. Nothing to click.
 
 - The window waits for a barcode scanner (it types like a keyboard and ends with
-  Enter). The scanned code is looked up in Odoo, by barcode, else by internal
-  reference.
+  Enter). The scanned code is looked up in Odoo, by barcode (the product's own
+  or one of its extra ones), else by internal reference; else its words are
+  searched in the names, and the products found are listed to pick from (see
+  [Search](#search)).
 - The label is printed straight away on the chosen printer, on the paper size
   that printer is set up for: no print dialog, no PDF to open.
 - The label is Odoo's own Dymo product label (57 × 32 mm, Dymo 11354): barcode
@@ -21,6 +23,9 @@ Scan a product, its label comes out of the label printer. Nothing to click.
   and beeps.
 - The stock in Odoo shows after each scan; for new goods, an option adds it
   too (see [Stock](#stock)), with a journal where each change can be undone.
+- A product without its code is found by name, brand, reference, category or
+  price, with its picture; a product without a barcode gets one of the shop's
+  own (see [Barcodes](#barcodes)).
 - One program, Windows and Linux, in French or English after the system.
 
 ![The window after a scan](docs/window.png)
@@ -99,6 +104,7 @@ url = "https://www.example.com"
 database = ""
 api_key = "…"
 lang = "fr_BE"
+barcode_prefix = ""      # e.g. "SHOP": the shop's own barcodes, SHOP000123X71
 
 [label]
 width_mm = 57.0          # another size keeps the same design, scaled
@@ -173,6 +179,45 @@ products a page. The journal is kept next to the settings
 (`stock-journal.jsonl`, one JSON line per scan or change), so it outlives the
 window, on each computer.
 
+## Search
+
+Typing words in the scan field instead of a code (*cagoule beige*), or
+scanning a code no product has, searches the words in the products' names,
+references, barcodes and brands: every word must be found. The products found
+open in the search window; a click on one does exactly what scanning it would
+have done (label shown or printed, stock band, journal line). A reference
+shared by several products opens the same list. When nothing is found, the red
+*Unknown product* card has a *Search for the product by name* button.
+
+*🔍 Search by name*, next to the scan field, opens the same window empty. Besides
+the words: brand (when Odoo has the brand module), reference, category (with
+its subcategories), price range, and *Only products without a barcode*. Forty
+products at most are listed, with the count of all those found.
+
+The pictures are Odoo's small product pictures, fetched in the background
+(picking a product never waits for them) and kept on disk until the product
+changes, in the cache folder (`~/.cache/krakiteque/thumbnails` on Linux,
+`%LOCALAPPDATA%\Valuya\krakiteque\cache\thumbnails` on Windows). Those unused
+for two months are removed.
+
+## Barcodes
+
+A product without a barcode shows a warning above its label, with **✚ Generate
+a barcode**. A product that has one gets a *✚ New barcode…* button under its
+label, to either:
+
+- **add a second barcode**: an extra *unit barcode* in Odoo, so both codes find
+  the product (Odoo's own scanning, the till, and Krakiteque);
+- **replace the barcode**: the old one no longer finds the product.
+
+The new barcode is the shop's own: the *Barcode prefix* of the settings
+(*Settings › Odoo*), a six-digit number following the highest one Odoo already
+has with that prefix (archived products and extra barcodes included), `X`, and
+two check digits that make the number plus them a multiple of 97:
+`SHOP000123X71`. No prefix, no barcodes: the button says to set one first. The
+label then shows with the new barcode, ready to print. Making barcodes needs
+an API key whose user may edit products.
+
 ## Command line
 
 ```
@@ -199,7 +244,10 @@ the fun-label window with the second drawing and that name, and
 `KRAKITEQUE_SNAPSHOT=file.png` saves a picture of the window after a few
 seconds, then quits; `KRAKITEQUE_ADD_STOCK=1` ticks *Add to the stock*,
 `KRAKITEQUE_FIX=1` clicks the scan's stock button once, and
-`KRAKITEQUE_JOURNAL=1` opens the journal. At build time, `KRAKITEQUE_FUN_DIR=folder` takes the
+`KRAKITEQUE_JOURNAL=1` opens the journal; `KRAKITEQUE_SEARCH=words` opens
+the search window on these words, `KRAKITEQUE_NEW_BARCODE=open` opens the
+barcode window on the label scanned with `KRAKITEQUE_SCAN` (`add` or `replace`
+also clicks that button: on a test Odoo). At build time, `KRAKITEQUE_FUN_DIR=folder` takes the
 drawings from another folder than `assets/fun/`.
 
 ## Develop
@@ -212,7 +260,9 @@ cargo check --target x86_64-pc-windows-msvc   # the Windows code, from Linux
 
 `src/label.rs` draws the labels, `src/fun.rs` holds the drawings,
 `src/printer/` holds the two ways to print,
-`src/odoo.rs` talks to Odoo's JSON-2 API, `src/app.rs` is the window.
+`src/odoo.rs` talks to Odoo's JSON-2 API, `src/app.rs` is the window,
+`src/app/search.rs` its search window (`src/app/thumbnails.rs` the pictures)
+and `src/app/new_barcode.rs` its barcode window.
 
 To release: bump `version` in `Cargo.toml`, tag `vX.Y.Z` and push the tag. The
 *Build* workflow publishes the Windows and Linux binaries the installers fetch.

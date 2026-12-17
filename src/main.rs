@@ -122,9 +122,14 @@ fn draw(data: &LabelData, cfg: &Config, file: &str) -> anyhow::Result<()> {
     bitmap.write_png(Path::new(file))
 }
 
+fn names(products: &[odoo::Product]) -> String {
+    products.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(" · ")
+}
+
 fn refused(lookup: Lookup, code: &str) -> anyhow::Result<()> {
     match lookup {
-        Lookup::Ambiguous(names) => bail!("several products have the reference {code}: {}", names.join(" · ")),
+        Lookup::Ambiguous(products) => bail!("several products have the reference {code}: {}", names(&products)),
+        Lookup::Candidates(products, _) => bail!("no product has the code {code}; by name: {}", names(&products)),
         _ => bail!("unknown product: {code}"),
     }
 }

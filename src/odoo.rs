@@ -17,6 +17,8 @@ pub struct Client {
     currencies: HashMap<i64, Currency>,
     /// Where added stock goes: the first warehouse's stock location.
     location: Option<i64>,
+    /// Whether products have a brand (`brand_id`), once asked.
+    brand: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +40,40 @@ pub struct Product {
     currency_id: Option<i64>,
     /// The stock on hand, when Odoo tracks it for this product.
     pub on_hand: Option<f64>,
+    pub brand: Option<String>,
+    /// When the product last changed (Odoo's `write_date`).
+    pub stamp: String,
+}
+
+/// What the search dialog looks for; empty criteria are left out.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Criteria {
+    /// Words each found in the name, the reference, the barcode or the brand.
+    pub words: String,
+    pub brand: String,
+    pub reference: String,
+    /// A product category, with its subcategories.
+    pub category: Option<i64>,
+    pub min_price: Option<f64>,
+    pub max_price: Option<f64>,
+    pub without_barcode: bool,
+}
+
+/// A page of search results, and how many products match in all.
+#[derive(Debug, Clone, Default)]
+pub struct Found {
+    pub products: Vec<Product>,
+    pub total: u64,
+}
+
+/// What a new barcode is for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NewBarcode {
+    /// The product's barcode: set, or replaced.
+    Main,
+    /// One more barcode for the product (a "unit barcode" in Odoo): the
+    /// others keep working.
+    Extra,
 }
 
 impl Client {
@@ -53,7 +89,7 @@ impl Client {
                 .root_certs(ureq::tls::RootCerts::PlatformVerifier)
                 .build(),
         );
-        Client { cfg, agent: config.build().into(), currencies: HashMap::new(), location: None }
+        Client { cfg, agent: config.build().into(), currencies: HashMap::new(), location: None, brand: None }
     }
 
     pub fn config(&self) -> &OdooConfig {
@@ -87,27 +123,176 @@ impl Client {
         count.as_u64().ok_or_else(|| anyhow!("unexpected answer: {count}"))
     }
 
-    /// Products matching a scanned code: by barcode, else by internal reference.
-    pub fn find(&self, code: &str) -> anyhow::Result<Vec<Product>> {
-        for field in ["barcode", "default_code"] {
-            let found = self.call(
-                "product.product",
-                "search_read",
-                json!({
-                    "domain": [[field, "=", code]],
-                    "fields": ["display_name", "barcode", "default_code", "lst_price", "currency_id", "is_storable", "qty_available", "product_tmpl_id"],
-                    "limit": 10,
-                    // Like the label report: the name without "[reference]".
-                    "context": { "display_default_code": false },
-                }),
-            )?;
-            let products: Vec<Product> =
-                found.as_array().map(|rows| rows.iter().map(product).collect()).unwrap_or_default();
+    /// Products matching a scanned code: by barcode (the product's own, then
+    /// its extra ones), else by internal reference.
+    pub fn find(&mut self, code: &str) -> anyhow::Result<Vec<Product>> {
+        for field in ["barcode", "product_uom_ids.barcode", "default_code"] {
+            let products = self.read_products(json!([[field, "=", code]]), 10)?;
             if !products.is_empty() {
                 return Ok(products);
             }
         }
         Ok(Vec::new())
+    }
+
+    /// Products matching `criteria`, by name: the first `limit` of them.
+    pub fn search(&mut self, criteria: &Criteria, limit: usize) -> anyhow::Result<Found> {
+        let domain = domain(criteria, self.has_brand());
+        let products = self.read_products(domain.clone(), limit)?;
+        let total = if products.len() < limit {
+            products.len() as u64
+        } else {
+            self.call("product.product", "search_count", json!({ "domain": domain }))?.as_u64().unwrap_or_default()
+        };
+        Ok(Found { products, total })
+    }
+
+    /// The product categories, by their full name ("All / Bijoux").
+    pub fn categories(&self) -> anyhow::Result<Vec<(i64, String)>> {
+        let rows = self.call(
+            "product.category",
+            "search_read",
+            json!({ "domain": [], "fields": ["complete_name"], "order": "complete_name" }),
+        )?;
+        let rows = rows.as_array().map(Vec::as_slice).unwrap_or_default();
+        Ok(rows
+            .iter()
+            .filter_map(|row| Some((row["id"].as_i64()?, row["complete_name"].as_str()?.to_string())))
+            .collect())
+    }
+
+    fn read_products(&mut self, domain: Value, limit: usize) -> anyhow::Result<Vec<Product>> {
+        let mut fields = vec![
+            "display_name",
+            "barcode",
+            "default_code",
+            "lst_price",
+            "currency_id",
+            "is_storable",
+            "qty_available",
+            "product_tmpl_id",
+            "write_date",
+        ];
+        if self.has_brand() {
+            fields.push("brand_id");
+        }
+        let found = self.call(
+            "product.product",
+            "search_read",
+            json!({
+                "domain": domain,
+                "fields": fields,
+                "limit": limit,
+                "order": "name, id",
+                // Like the label report: the name without "[reference]".
+                "context": { "display_default_code": false },
+            }),
+        )?;
+        Ok(found.as_array().map(|rows| rows.iter().map(product).collect()).unwrap_or_default())
+    }
+
+    /// Products have a brand where the brand module is installed.
+    pub fn has_brand(&mut self) -> bool {
+        if let Some(known) = self.brand {
+            return known;
+        }
+        let fields =
+            self.call("product.product", "fields_get", json!({ "allfields": ["brand_id"], "attributes": ["type"] }));
+        let Ok(fields) = fields else { return false };
+        let known = fields.get("brand_id").is_some();
+        self.brand = Some(known);
+        known
+    }
+
+    /// When the product templates `ids` last changed.
+    pub fn template_stamps(&self, ids: &[i64]) -> anyhow::Result<HashMap<i64, String>> {
+        let rows = self.call("product.template", "read", json!({ "ids": ids, "fields": ["write_date"] }))?;
+        let rows = rows.as_array().map(Vec::as_slice).unwrap_or_default();
+        Ok(rows.iter().filter_map(|row| Some((row["id"].as_i64()?, row["write_date"].as_str()?.to_string()))).collect())
+    }
+
+    /// The products' small pictures (128 pixels), as Odoo keeps them (WebP,
+    /// PNG or JPEG); none for a product without one.
+    pub fn images(&self, ids: &[i64]) -> anyhow::Result<Vec<(i64, Option<Vec<u8>>)>> {
+        use base64::Engine;
+        let rows = self.call("product.product", "read", json!({ "ids": ids, "fields": ["image_128"] }))?;
+        let rows = rows.as_array().map(Vec::as_slice).unwrap_or_default();
+        Ok(rows
+            .iter()
+            .filter_map(|row| {
+                let image = row["image_128"]
+                    .as_str()
+                    .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok());
+                Some((row["id"].as_i64()?, image))
+            })
+            .collect())
+    }
+
+    /// Gives the product a new barcode of the shop's own (with the prefix
+    /// "SHOP": "SHOP000842X55"), one no product has yet; answers it.
+    pub fn new_barcode(&mut self, product_id: i64, kind: NewBarcode) -> anyhow::Result<String> {
+        let prefix = self.cfg.prefix().ok_or_else(|| anyhow!("{}", tr("No barcode prefix in the settings.")))?;
+        let mut number = self.highest(&prefix)? + 1;
+        let code = loop {
+            let code = house_barcode(&prefix, number);
+            if !self.barcode_taken(&code)? {
+                break code;
+            }
+            number += 1;
+        };
+        match kind {
+            NewBarcode::Main => {
+                self.call("product.product", "write", json!({ "ids": [product_id], "vals": { "barcode": code } }))?;
+            }
+            NewBarcode::Extra => {
+                let rows =
+                    self.call("product.product", "read", json!({ "ids": [product_id], "fields": ["uom_id"] }))?;
+                let uom = rows.get(0).and_then(|row| row["uom_id"].get(0)).and_then(Value::as_i64);
+                let uom = uom.ok_or_else(|| anyhow!("{}", tr("product not found")))?;
+                self.call(
+                    "product.uom",
+                    "create",
+                    json!({ "vals_list": [{ "product_id": product_id, "uom_id": uom, "barcode": code }] }),
+                )?;
+            }
+        }
+        Ok(code)
+    }
+
+    /// The highest number of the shop's barcodes, archived products included.
+    fn highest(&self, prefix: &str) -> anyhow::Result<u64> {
+        let mut highest = 0;
+        for model in ["product.product", "product.uom"] {
+            let rows = self.call(
+                model,
+                "search_read",
+                json!({
+                    "domain": [["barcode", "=ilike", format!("{prefix}%")]],
+                    "fields": ["barcode"],
+                    "context": { "active_test": false },
+                }),
+            )?;
+            for row in rows.as_array().map(Vec::as_slice).unwrap_or_default() {
+                if let Some(number) = row["barcode"].as_str().and_then(|code| house_number(prefix, code)) {
+                    highest = highest.max(number);
+                }
+            }
+        }
+        Ok(highest)
+    }
+
+    fn barcode_taken(&self, code: &str) -> anyhow::Result<bool> {
+        for model in ["product.product", "product.uom"] {
+            let count = self.call(
+                model,
+                "search_count",
+                json!({ "domain": [["barcode", "=", code]], "context": { "active_test": false } }),
+            )?;
+            if count.as_u64() != Some(0) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// What goes on the label of `product`, price formatted in its currency.
@@ -216,7 +401,60 @@ fn product(row: &Value) -> Product {
         price: row["lst_price"].as_f64().unwrap_or(0.0),
         currency_id: row["currency_id"].get(0).and_then(Value::as_i64),
         on_hand: if row["is_storable"].as_bool() == Some(true) { row["qty_available"].as_f64() } else { None },
+        brand: row["brand_id"].get(1).and_then(Value::as_str).map(str::to_string),
+        stamp: row["write_date"].as_str().unwrap_or_default().to_string(),
     }
+}
+
+/// The Odoo domain of `criteria`; `brand`: products have a brand.
+fn domain(criteria: &Criteria, brand: bool) -> Value {
+    let mut domain = Vec::new();
+    for word in criteria.words.split_whitespace() {
+        let mut fields = vec!["name", "default_code", "barcode"];
+        if brand {
+            fields.push("brand_id.name");
+        }
+        // Any of the fields: "|" before all of them but one.
+        domain.extend(std::iter::repeat_n(json!("|"), fields.len() - 1));
+        domain.extend(fields.iter().map(|field| json!([field, "ilike", word])));
+    }
+    if brand && !criteria.brand.trim().is_empty() {
+        domain.push(json!(["brand_id.name", "ilike", criteria.brand.trim()]));
+    }
+    if !criteria.reference.trim().is_empty() {
+        domain.push(json!(["default_code", "ilike", criteria.reference.trim()]));
+    }
+    if let Some(category) = criteria.category {
+        domain.push(json!(["categ_id", "child_of", category]));
+    }
+    if let Some(price) = criteria.min_price {
+        domain.push(json!(["list_price", ">=", price]));
+    }
+    if let Some(price) = criteria.max_price {
+        domain.push(json!(["list_price", "<=", price]));
+    }
+    if criteria.without_barcode {
+        domain.push(json!(["barcode", "=", false]));
+    }
+    Value::Array(domain)
+}
+
+/// The shop's barcode number `n`: "SHOP000842X55", where the number and the
+/// two check digits add up to a multiple of 97.
+fn house_barcode(prefix: &str, n: u64) -> String {
+    format!("{prefix}{n:06}X{:02}", (97 - n % 97) % 97)
+}
+
+/// The number of one of the shop's barcodes, even typed by hand with fewer
+/// digits ("SHOP0544X38").
+fn house_number(prefix: &str, code: &str) -> Option<u64> {
+    let (number, check) = code
+        .get(..prefix.len())
+        .filter(|p| p.eq_ignore_ascii_case(prefix))
+        .and(code.get(prefix.len()..))?
+        .split_once('X')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (digits(number) && digits(check) && check.len() == 2).then(|| number.parse().ok()).flatten()
 }
 
 fn describe_error(status: u16, body: &str) -> String {
@@ -277,6 +515,66 @@ mod tests {
         assert_eq!(p.barcode, None);
         assert_eq!(p.default_code.as_deref(), Some("NAPO-1"));
         assert_eq!(p.currency_id, Some(125));
+    }
+
+    #[test]
+    fn shop_barcodes() {
+        // As found in a shop's Odoo.
+        assert_eq!(house_barcode("NAPO", 2), "NAPO000002X95");
+        assert_eq!(house_barcode("NAPO", 284), "NAPO000284X07");
+        assert_eq!(house_barcode("NAPO", 228), "NAPO000228X63");
+        assert_eq!(house_barcode("KRAK", 97), "KRAK000097X00");
+        assert_eq!(house_number("NAPO", "NAPO000540X42"), Some(540));
+        assert_eq!(house_number("NAPO", "NAPO0544X38"), Some(544));
+        assert_eq!(house_number("NAPO", "NAPOPL1010"), None);
+        assert_eq!(house_number("NAPO", "NAPO§1011"), None);
+        assert_eq!(house_number("NAPO", "NAPO12X3"), None);
+        assert_eq!(house_number("NAPO", "KRAK000002X95"), None);
+        assert_eq!(house_number("NA", "NAPO000002X95"), None);
+    }
+
+    #[test]
+    fn search_domain() {
+        let criteria = Criteria {
+            words: " bracelet  bazou ".into(),
+            category: Some(15),
+            max_price: Some(20.0),
+            without_barcode: true,
+            ..Criteria::default()
+        };
+        let word = |w: &str| {
+            json!([
+                "|",
+                "|",
+                "|",
+                ["name", "ilike", w],
+                ["default_code", "ilike", w],
+                ["barcode", "ilike", w],
+                ["brand_id.name", "ilike", w]
+            ])
+        };
+        let mut expected = Vec::new();
+        for w in ["bracelet", "bazou"] {
+            expected.extend(word(w).as_array().unwrap().clone());
+        }
+        expected.extend([
+            json!(["categ_id", "child_of", 15]),
+            json!(["list_price", "<=", 20.0]),
+            json!(["barcode", "=", false]),
+        ]);
+        assert_eq!(domain(&criteria, true), Value::Array(expected));
+        // Without the brand module, no brand.
+        let criteria = Criteria { words: "lapin".into(), brand: "Jollein".into(), ..Criteria::default() };
+        assert_eq!(
+            domain(&criteria, false),
+            json!([
+                "|",
+                "|",
+                ["name", "ilike", "lapin"],
+                ["default_code", "ilike", "lapin"],
+                ["barcode", "ilike", "lapin"]
+            ])
+        );
     }
 
     #[test]
