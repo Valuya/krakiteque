@@ -10,6 +10,7 @@ use crate::label::Bitmap;
 pub struct Drawing {
     pub name_fr: &'static str,
     pub name_en: &'static str,
+    pub name_nl: &'static str,
     pub png: &'static [u8],
 }
 
@@ -17,7 +18,11 @@ include!(concat!(env!("OUT_DIR"), "/fun.rs"));
 
 impl Drawing {
     pub fn name(&self) -> &'static str {
-        if crate::i18n::french() { self.name_fr } else { self.name_en }
+        match crate::i18n::lang() {
+            crate::i18n::Lang::French => self.name_fr,
+            crate::i18n::Lang::Dutch => self.name_nl,
+            crate::i18n::Lang::English => self.name_en,
+        }
     }
 
     /// The drawing in shades of grey, transparency as white.

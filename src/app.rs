@@ -947,7 +947,8 @@ impl App {
     /// Scanners type like a keyboard: when the window is not in front, scans
     /// go to another window. Say so where it cannot be missed.
     fn focus_warning(&self, ui: &mut egui::Ui) {
-        if ui.input(|i| i.viewport().focused) != Some(false) {
+        // A snapshot's window never has the keyboard: no point saying so.
+        if ui.input(|i| i.viewport().focused) != Some(false) || self.snapshot.is_some() {
             return;
         }
         Frame::new()
@@ -1377,7 +1378,7 @@ impl App {
                                     });
                                 });
                                 // Each scan of the product, on demand.
-                                let title = format!("{} : {}", tr("Detail"), scans(group.scans(&self.journal)));
+                                let title = format!("{} {}", tr("Detail:"), scans(group.scans(&self.journal)));
                                 egui::CollapsingHeader::new(RichText::new(title).color(MUTED).size(13.0))
                                     .id_salt(("journal", group.product_id))
                                     .default_open(focused)
