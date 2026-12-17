@@ -11,8 +11,10 @@ mod barcode;
 mod config;
 mod fun;
 mod i18n;
+mod journal;
 mod label;
 mod odoo;
+mod own_barcode;
 #[cfg(not(windows))]
 mod pdf;
 mod printer;
@@ -89,7 +91,7 @@ fn run(args: &[&str]) -> anyhow::Result<()> {
             let cfg = Config::load()?;
             let mut client = odoo::Client::new(cfg.odoo.clone());
             match station::lookup(&mut client, &cfg, code)? {
-                Lookup::Found(data) => draw(&data, &cfg, file),
+                Lookup::Found(data, _) => draw(&data, &cfg, file),
                 other => refused(other, code),
             }
         }
@@ -97,7 +99,7 @@ fn run(args: &[&str]) -> anyhow::Result<()> {
             let cfg = Config::load()?;
             let mut client = odoo::Client::new(cfg.odoo.clone());
             match station::scan(&mut client, &cfg, code)? {
-                Lookup::Found(data) => {
+                Lookup::Found(data, _) => {
                     println!("{} × {}", cfg.copies, data.name);
                     Ok(())
                 }
@@ -111,7 +113,8 @@ fn run(args: &[&str]) -> anyhow::Result<()> {
 /// Writes the label as a picture, or, for a `.pdf` name, as the very document
 /// handed to CUPS.
 fn draw(data: &LabelData, cfg: &Config, file: &str) -> anyhow::Result<()> {
-    let bitmap = label::render(data, cfg.label.width_mm, cfg.label.height_mm, cfg.label.dpi as f32 / 25.4, cfg.label.style());
+    let bitmap =
+        label::render(data, cfg.label.width_mm, cfg.label.height_mm, cfg.label.dpi as f32 / 25.4, cfg.label.style());
     #[cfg(not(windows))]
     if file.ends_with(".pdf") {
         std::fs::write(file, pdf::single_page(&bitmap, cfg.label.width_mm, cfg.label.height_mm))?;
@@ -120,9 +123,14 @@ fn draw(data: &LabelData, cfg: &Config, file: &str) -> anyhow::Result<()> {
     bitmap.write_png(Path::new(file))
 }
 
+fn names(products: &[odoo::Product]) -> String {
+    products.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(" · ")
+}
+
 fn refused(lookup: Lookup, code: &str) -> anyhow::Result<()> {
     match lookup {
-        Lookup::Ambiguous(names) => bail!("several products have the reference {code}: {}", names.join(" · ")),
+        Lookup::Ambiguous(products) => bail!("several products have the reference {code}: {}", names(&products)),
+        Lookup::Candidates(products, _) => bail!("no product has the code {code}; by name: {}", names(&products)),
         _ => bail!("unknown product: {code}"),
     }
 }

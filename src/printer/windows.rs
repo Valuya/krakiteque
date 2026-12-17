@@ -9,9 +9,9 @@ use std::ptr::{null, null_mut};
 use anyhow::bail;
 use windows_sys::Win32::Foundation::{GetLastError, POINT};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, CreateDCW, DEVMODEW, DIB_RGB_COLORS, DM_IN_BUFFER, DM_OUT_BUFFER,
-    DM_PAPERLENGTH, DM_PAPERSIZE, DM_PAPERWIDTH, DMPAPER_USER, DeleteDC, GetDeviceCaps, HDC, HORZRES, LOGPIXELSX,
-    LOGPIXELSY, SRCCOPY, SetStretchBltMode, StretchDIBits, VERTRES,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, CreateDCW, DEVMODEW, DIB_RGB_COLORS, DM_IN_BUFFER,
+    DM_OUT_BUFFER, DM_PAPERLENGTH, DM_PAPERSIZE, DM_PAPERWIDTH, DMPAPER_USER, DeleteDC, GetDeviceCaps, HDC, HORZRES,
+    LOGPIXELSX, LOGPIXELSY, SRCCOPY, SetStretchBltMode, StretchDIBits, VERTRES,
 };
 use windows_sys::Win32::Graphics::Printing::{
     ClosePrinter, DocumentPropertiesW, EnumPrintersW, GetDefaultPrinterW, OpenPrinterW, PRINTER_ENUM_CONNECTIONS,
@@ -232,11 +232,11 @@ pub fn print(printer: &str, art: &dyn Artwork, label: &LabelConfig, copies: u32)
     let (paper, settings) = match chosen_paper(printer, label) {
         Some(sheet) => (sheet.describe(), settings_with_paper(printer, sheet.id)),
         None => match own_label_paper(printer) {
-        Some(sheet) => (format!("{} {}", tr("roll's"), sheet.describe()), own_settings(printer)),
-        None => match label_paper(printer, label) {
-            Some(sheet) => (sheet.describe(), settings_with_paper(printer, sheet.id)),
-            None => (tr("printer's default").to_string(), None),
-        },
+            Some(sheet) => (format!("{} {}", tr("roll's"), sheet.describe()), own_settings(printer)),
+            None => match label_paper(printer, label) {
+                Some(sheet) => (sheet.describe(), settings_with_paper(printer, sheet.id)),
+                None => (tr("printer's default").to_string(), None),
+            },
         },
     };
     let devmode = settings.as_ref().map_or(null(), |s| s.as_ptr().cast::<DEVMODEW>());
@@ -256,7 +256,8 @@ pub fn print(printer: &str, art: &dyn Artwork, label: &LabelConfig, copies: u32)
     // Drivers disagree on which side of a label is its width: turn the label
     // when the page is the other way round.
     let turned = ((page_w_mm >= page_h_mm) != (label.width_mm >= label.height_mm)) != label.rotate;
-    let orientation = settings.as_ref().map(|s| unsafe { (*s.as_ptr().cast::<DEVMODEW>()).Anonymous1.Anonymous1.dmOrientation });
+    let orientation =
+        settings.as_ref().map(|s| unsafe { (*s.as_ptr().cast::<DEVMODEW>()).Anonymous1.Anonymous1.dmOrientation });
     super::report(format!(
         "{}: {}; page {:.1} × {:.1} mm, {:.0} dpi; orientation {}; {}",
         tr("paper"),
@@ -286,7 +287,13 @@ pub fn print(printer: &str, art: &dyn Artwork, label: &LabelConfig, copies: u32)
 
     let (pixels, header) = dib(&bitmap);
     let title = wide("Krakiteque");
-    let document = DOCINFOW { cbSize: size_of::<DOCINFOW>() as i32, lpszDocName: title.as_ptr(), lpszOutput: null(), lpszDatatype: null(), fwType: 0 };
+    let document = DOCINFOW {
+        cbSize: size_of::<DOCINFOW>() as i32,
+        lpszDocName: title.as_ptr(),
+        lpszOutput: null(),
+        lpszDatatype: null(),
+        fwType: 0,
+    };
     unsafe {
         if StartDocW(hdc, &document) <= 0 {
             bail!("{} \"{printer}\" (error {})", tr("printing failed on"), GetLastError());

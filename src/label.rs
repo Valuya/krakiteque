@@ -137,7 +137,12 @@ impl LabelData {
             name: "Krakiteque — test label / étiquette de test".into(),
             barcode: Some("5412345678908".into()),
             default_code: Some("TEST-001".into()),
-            price: Some(Price { prefix: String::new(), whole: "12,".into(), cents: "95".into(), suffix: "\u{a0}€".into() }),
+            price: Some(Price {
+                prefix: String::new(),
+                whole: "12,".into(),
+                cents: "95".into(),
+                suffix: "\u{a0}€".into(),
+            }),
         }
     }
 }
@@ -273,7 +278,8 @@ impl Painter {
         let mut price_left = right - 4.0;
         if let Some(price) = &data.price {
             let size = PRICE;
-            let parts = [(&price.prefix, size), (&price.whole, size), (&price.cents, size * 0.5), (&price.suffix, size)];
+            let parts =
+                [(&price.prefix, size), (&price.whole, size), (&price.cents, size * 0.5), (&price.suffix, size)];
             let total: f32 = parts.iter().map(|(text, size)| width_of(&bold, *size, text)).sum();
             // `.o_label_price_small`: 2 mm to the right of the amount.
             let mut px = right - 4.0 - PAD - total;
@@ -581,7 +587,12 @@ mod tests {
 
     #[test]
     fn a_name_goes_under_the_drawing() {
-        let with = FunLabel { drawing: Arc::new(ring()), text: "Zoé".into() }.render(57.0, 32.0, 300.0 / 25.4, Style::default());
+        let with = FunLabel { drawing: Arc::new(ring()), text: "Zoé".into() }.render(
+            57.0,
+            32.0,
+            300.0 / 25.4,
+            Style::default(),
+        );
         let ink = |rows: std::ops::Range<u32>| {
             rows.flat_map(|y| (0..with.width).map(move |x| (x, y)))
                 .filter(|(x, y)| with.pixels[(y * with.width + x) as usize] == 0)

@@ -2,6 +2,10 @@
 //! keyboard, the label that was just printed in plain sight, colours that say
 //! at a glance whether it worked, and the settings out of the way.
 
+mod new_barcode;
+mod search;
+mod thumbnails;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -14,10 +18,11 @@ use eframe::egui::{
 use crate::config::{self, Config, LabelConfig, OdooConfig};
 use crate::fun;
 use crate::i18n::{labels, tr};
+use crate::journal::{self, Fix};
 use crate::label::{self, Artwork, Bitmap, FunLabel, LabelData};
-use crate::odoo::Client;
+use crate::odoo::{self, AdjustError, Client, Product};
 use crate::printer::{self, Paper};
-use crate::station::{self, Lookup};
+use crate::station::{self, Item, Lookup};
 
 // Le petit Napo's colours (navy, teal, olive), kept calm.
 const NAVY: Color32 = Color32::from_rgb(0x00, 0x28, 0x50);
@@ -39,11 +44,54 @@ const BOLD: &str = "bold";
 /// Size of the settings' text fields.
 const FIELD: [f32; 2] = [320.0, 32.0];
 const HISTORY: usize = 30;
+/// The journal's periods: hours back (none: everything), and their button.
+const JOURNAL_SPANS: &[(Option<i64>, &str)] = &[
+    (Some(1), "1 h"),
+    (Some(8), "8 h"),
+    (Some(24), "24 h"),
+    (Some(24 * 7), "7 days"),
+    (Some(24 * 30), "30 days"),
+    (None, "All"),
+];
+/// Products per page of the journal.
+const JOURNAL_PAGE: usize = 10;
 /// Resolution of the on-screen preview, in pixels per millimetre.
 const PREVIEW_PX_PER_MM: f32 = 12.0;
 
 enum Job {
-    Scan { code: String, print: bool },
+    /// `add`: add the labels' count to the stock.
+    Scan {
+        code: String,
+        print: bool,
+        add: bool,
+    },
+    /// Adds `delta` to the stock of the product of journal lines `sources`;
+    /// `entry` is the line to write, once the stock and time are filled in.
+    Adjust {
+        sources: Vec<usize>,
+        entry: journal::Entry,
+        delta: f64,
+    },
+    /// A product picked from a list: as if `code` had found it.
+    Pick {
+        product: Product,
+        code: String,
+        print: bool,
+        add: bool,
+    },
+    Search(odoo::Criteria),
+    /// The categories, and whether products have a brand.
+    Categories,
+    NewBarcode {
+        product_id: i64,
+        kind: odoo::NewBarcode,
+    },
+    /// Tells whether the adjustment of journal line `line`, which Odoo did
+    /// not answer, was made.
+    Settle {
+        line: usize,
+        pending: journal::Pending,
+    },
     Print(LabelData),
     TestPrint,
     Check,
@@ -51,7 +99,33 @@ enum Job {
 }
 
 enum Event {
+    /// A scan's line for the stock journal; comes before the label's event.
+    Stock(journal::Entry),
+    /// The journal's lines `sources` were corrected by `entry`.
+    Adjusted {
+        sources: Vec<usize>,
+        entry: journal::Entry,
+    },
+    AdjustFailed(String),
+    Settled {
+        line: usize,
+        pending: journal::Pending,
+        outcome: odoo::Settled,
+    },
     Found(LabelData),
+    /// No product has the code: none either by name.
+    Unknown(String),
+    /// Products to choose from: those of the scanned `code` (`ambiguous`),
+    /// or those with it in their name, `total` in all.
+    Choose {
+        code: String,
+        products: Vec<Product>,
+        total: u64,
+        ambiguous: bool,
+    },
+    Searched(Result<odoo::Found, String>),
+    Categories(Result<(Vec<(i64, String)>, bool), String>),
+    BarcodeMade(Result<String, String>),
     Printed(LabelData, u32),
     PrintFailed(LabelData, String),
     /// The printer, and what was asked of its driver.
@@ -129,6 +203,14 @@ enum Action {
     OpenSettings,
     PrintShown,
     Reprint(usize),
+    /// The button of journal lines: of one scan, or of a product's period.
+    Fix(Vec<usize>, Fix),
+    /// Opens the journal on this product.
+    ShowInJournal(i64),
+    /// Opens the search dialog on these words.
+    Search(String),
+    /// Opens the new-barcode dialog for this product.
+    NewBarcode(i64, LabelData),
 }
 
 struct App {
@@ -148,6 +230,37 @@ struct App {
     settings: Option<Settings>,
     drawings: Vec<Choice>,
     fun: Option<FunDialog>,
+    /// Each scan adds its labels' count to the stock. Off at each start:
+    /// it is for new goods only.
+    add_stock: bool,
+    journal: Vec<journal::Entry>,
+    /// The journal line of the label on show.
+    current: Option<usize>,
+    /// The journal lines whose button was clicked, until Odoo answers.
+    adjusting: Option<Vec<usize>>,
+    /// What went wrong with a line's button, or with the journal's file.
+    stock_problem: Option<String>,
+    journal_open: bool,
+    /// How far back the journal shows, in hours; none: all of it.
+    journal_hours: Option<i64>,
+    /// The journal's page, from 0.
+    journal_page: usize,
+    /// The product the journal was opened for: shown, unfolded, marked.
+    journal_focus: Option<i64>,
+    /// Go to the focused product's page, once.
+    journal_jump: bool,
+    /// The search dialog, while it is open.
+    search: Option<search::Search>,
+    /// The product categories and whether products have a brand, once known.
+    categories: Option<(Vec<(i64, String)>, bool)>,
+    /// The code last scanned, when no product has it.
+    unknown: Option<String>,
+    /// The new-barcode dialog, while it is open.
+    new_barcode: Option<new_barcode::NewBarcodeDialog>,
+    thumbnails: thumbnails::Thumbnails,
+    /// A `Job::Settle` is on its way, asked at `settle_asked` (seconds).
+    settling: bool,
+    settle_asked: f64,
     jobs: Sender<(Job, Config)>,
     events: Receiver<Event>,
     /// Debug aid: KRAKITEQUE_SNAPSHOT=file.png saves a picture of the
@@ -162,25 +275,65 @@ fn worker(jobs: Receiver<(Job, Config)>, events: Sender<Event>, ctx: egui::Conte
         if client.as_ref().is_none_or(|c| c.config() != &cfg.odoo) {
             client = Some(Client::new(cfg.odoo.clone()));
         }
-        let event = handle(job, &cfg, client.as_mut().expect("just set"));
-        if events.send(event).is_err() {
-            return;
+        for event in handle(job, &cfg, client.as_mut().expect("just set")) {
+            if events.send(event).is_err() {
+                return;
+            }
         }
         ctx.request_repaint();
     }
 }
 
-fn handle(job: Job, cfg: &Config, client: &mut Client) -> Event {
-    match job {
-        Job::Scan { code, print } => match station::lookup(client, cfg, &code) {
-            Ok(Lookup::Found(data)) if print => print_label(data, cfg),
-            Ok(Lookup::Found(data)) => Event::Found(data),
-            Ok(Lookup::NotFound) => Event::Problem(format!("{} — {code}", tr("Unknown product"))),
-            Ok(Lookup::Ambiguous(names)) => {
-                Event::Problem(format!("{} {code} : {}", tr("Several products have the reference"), names.join(" · ")))
+fn handle(job: Job, cfg: &Config, client: &mut Client) -> Vec<Event> {
+    let event = match job {
+        Job::Scan { code, print, add } => match station::lookup(client, cfg, &code) {
+            Ok(Lookup::Found(data, item)) => return found(client, cfg, data, item, &code, print, add),
+            Ok(Lookup::NotFound) => Event::Unknown(code),
+            Ok(Lookup::Ambiguous(products)) => {
+                Event::Choose { code, total: products.len() as u64, products, ambiguous: true }
             }
+            Ok(Lookup::Candidates(products, total)) => Event::Choose { code, products, total, ambiguous: false },
             Err(e) => Event::Problem(format!("{e:#}")),
         },
+        Job::Pick { product, code, print, add } => {
+            let (data, item) = station::chosen(client, cfg, &product);
+            return found(client, cfg, data, item, &code, print, add);
+        }
+        Job::Search(criteria) => {
+            Event::Searched(client.search(&criteria, search::RESULTS).map_err(|e| format!("{e:#}")))
+        }
+        Job::Categories => {
+            Event::Categories(client.categories().map(|c| (c, client.has_brand())).map_err(|e| format!("{e:#}")))
+        }
+        Job::NewBarcode { product_id, kind } => return new_barcode::make(client, cfg, product_id, kind),
+        Job::Adjust { sources, mut entry, delta } => {
+            entry.time = journal::Entry::now();
+            entry.corrects = sources.last().copied();
+            entry.settled = false;
+            entry.error = None;
+            entry.pending = None;
+            entry.settles = sources.clone();
+            match client.adjust(entry.product_id, delta) {
+                Ok((before, added)) => {
+                    entry.before = Some(before);
+                    entry.added = added;
+                    Event::Adjusted { sources, entry }
+                }
+                // Maybe made: written down without a button, so that the
+                // lines it corrects lose theirs too, until it is known.
+                Err(AdjustError::Unknown(e, pending)) => {
+                    entry.added = 0.0;
+                    entry.error = Some(format!("{e:#}"));
+                    entry.pending = Some(pending);
+                    Event::Adjusted { sources, entry }
+                }
+                Err(e) => Event::AdjustFailed(e.message()),
+            }
+        }
+        Job::Settle { line, pending } => {
+            let outcome = client.settle(&pending);
+            Event::Settled { line, pending, outcome }
+        }
         Job::Print(data) => print_label(data, cfg),
         Job::TestPrint => match printer::print(&cfg.printer, &LabelData::sample(), &cfg.label, 1) {
             Ok(()) => Event::TestPrinted(cfg.printer.clone(), printer::last_report()),
@@ -191,7 +344,57 @@ fn handle(job: Job, cfg: &Config, client: &mut Client) -> Event {
             Ok(()) => Event::FunPrinted,
             Err(e) => Event::FunFailed(format!("{e:#}")),
         },
+    };
+    vec![event]
+}
+
+/// A scan that found its product: the journal's line, then the label.
+fn found(
+    client: &mut Client,
+    cfg: &Config,
+    data: LabelData,
+    item: Item,
+    code: &str,
+    print: bool,
+    add: bool,
+) -> Vec<Event> {
+    let stock = Event::Stock(scanned(client, &data, &item, code, f64::from(cfg.copies), add));
+    let label = if print { print_label(data, cfg) } else { Event::Found(data) };
+    vec![stock, label]
+}
+
+/// The journal line of a scan, after adding to the stock when asked.
+fn scanned(client: &mut Client, data: &LabelData, item: &Item, code: &str, count: f64, add: bool) -> journal::Entry {
+    let mut entry = journal::Entry {
+        time: journal::Entry::now(),
+        product_id: item.product_id,
+        template_id: item.template_id,
+        name: data.name.clone(),
+        code: code.to_string(),
+        count,
+        before: item.on_hand,
+        added: 0.0,
+        corrects: None,
+        settled: false,
+        error: None,
+        pending: None,
+        settles: Vec::new(),
+        odoo: Client::identity(client.config()),
+    };
+    if add && item.on_hand.is_some() {
+        match client.adjust(item.product_id, count) {
+            Ok((before, added)) => {
+                entry.before = Some(before);
+                entry.added = added;
+            }
+            Err(AdjustError::Unknown(e, pending)) => {
+                entry.error = Some(format!("{e:#}"));
+                entry.pending = Some(pending);
+            }
+            Err(e) => entry.error = Some(e.message()),
+        }
     }
+    entry
 }
 
 fn print_label(data: LabelData, cfg: &Config) -> Event {
@@ -212,6 +415,10 @@ impl App {
         let (event_queue, events) = channel();
         let ctx = cc.egui_ctx.clone();
         std::thread::spawn(move || worker(job_queue, event_queue, ctx));
+        let (journal, stock_problem) = match journal::load() {
+            Ok(journal) => (journal, None),
+            Err(e) => (Vec::new(), Some(format!("{e:#}"))),
+        };
         let mut app = App {
             settings: (!cfg.odoo.is_complete()).then(|| Settings::of(&cfg)),
             saved: cfg.clone(),
@@ -227,6 +434,24 @@ impl App {
             history: Vec::new(),
             drawings: Vec::new(),
             fun: None,
+            add_stock: std::env::var_os("KRAKITEQUE_ADD_STOCK").is_some(),
+            journal,
+            current: None,
+            adjusting: None,
+            stock_problem,
+            // Debug aid: open the journal at once.
+            journal_open: std::env::var_os("KRAKITEQUE_JOURNAL").is_some(),
+            journal_hours: Some(8),
+            journal_page: 0,
+            journal_focus: None,
+            journal_jump: false,
+            search: None,
+            categories: None,
+            unknown: None,
+            new_barcode: None,
+            thumbnails: thumbnails::Thumbnails::new(&cc.egui_ctx),
+            settling: false,
+            settle_asked: f64::NEG_INFINITY,
             jobs,
             events,
             snapshot: std::env::var_os("KRAKITEQUE_SNAPSHOT").map(Into::into),
@@ -237,13 +462,21 @@ impl App {
             app.scan = code;
             app.submit_scan();
         }
+        // Debug aid: open the search dialog on these words.
+        if let Ok(words) = std::env::var("KRAKITEQUE_SEARCH") {
+            app.open_search(words, None);
+        }
         // Debug aid: open the fun-label dialog, with this drawing picked
         // (a number, from 1) and this name.
         if let Ok(pick) = std::env::var("KRAKITEQUE_FUN") {
             app.open_fun(&cc.egui_ctx);
             if let Some(dialog) = &mut app.fun {
                 let mut parts = pick.splitn(2, ':');
-                dialog.selected = parts.next().and_then(|n| n.parse::<usize>().ok()).and_then(|n| n.checked_sub(1)).filter(|&i| i < app.drawings.len());
+                dialog.selected = parts
+                    .next()
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .and_then(|n| n.checked_sub(1))
+                    .filter(|&i| i < app.drawings.len());
                 dialog.name = parts.next().unwrap_or_default().to_string();
             }
         }
@@ -259,7 +492,11 @@ impl App {
 
     /// Asks the driver again for its paper, when the printer or size changed.
     fn refresh_paper(&mut self, force: bool) {
-        let key = (self.cfg.printer.clone(), (self.cfg.label.width_mm * 10.0) as i32, (self.cfg.label.height_mm * 10.0) as i32);
+        let key = (
+            self.cfg.printer.clone(),
+            (self.cfg.label.width_mm * 10.0) as i32,
+            (self.cfg.label.height_mm * 10.0) as i32,
+        );
         if force || key != self.paper_key {
             self.paper = printer::paper(&self.cfg.printer, &self.cfg.label);
             self.paper_key = key;
@@ -283,7 +520,7 @@ impl App {
         if self.cfg.auto_print {
             self.queued += 1;
         }
-        self.send(Job::Scan { code, print: self.cfg.auto_print }, self.cfg.clone(), Some(busy));
+        self.send(Job::Scan { code, print: self.cfg.auto_print, add: self.add_stock }, self.cfg.clone(), Some(busy));
     }
 
     fn print_shown(&mut self) {
@@ -308,6 +545,94 @@ impl App {
         }
     }
 
+    /// A button of the journal: undo what lines added, or add what they
+    /// scanned.
+    fn fix(&mut self, lines: Vec<usize>, fix: Fix) {
+        let Some(mut entry) = lines.last().and_then(|&i| self.journal.get(i)).cloned() else {
+            return;
+        };
+        // A line of another database names another product there.
+        if entry.odoo != Client::identity(&self.cfg.odoo) {
+            self.stock_problem = Some(tr("This line belongs to another Odoo database: nothing was changed.").into());
+            return;
+        }
+        if self.adjusting.is_some() {
+            return;
+        }
+        let delta = match fix {
+            Fix::Undo(n) => -n,
+            Fix::Add(n) => n,
+        };
+        entry.count = delta.abs();
+        self.adjusting = Some(lines.clone());
+        self.stock_problem = None;
+        let job = Job::Adjust { sources: lines, entry, delta };
+        self.send(job, self.cfg.clone(), Some(tr("Updating the stock…").into()));
+    }
+
+    /// Every few seconds, asks Odoo again about the oldest adjustment it did
+    /// not answer.
+    fn settle_pending(&mut self, ctx: &egui::Context) {
+        let odoo = Client::identity(&self.cfg.odoo);
+        let next = self
+            .journal
+            .iter()
+            .enumerate()
+            .find_map(|(i, e)| e.pending.as_ref().filter(|_| e.odoo == odoo).map(|p| (i, p.clone())));
+        let Some((line, pending)) = next else { return };
+        ctx.request_repaint_after(std::time::Duration::from_secs(2));
+        let now = ctx.input(|i| i.time);
+        if self.settling || now - self.settle_asked < 10.0 {
+            return;
+        }
+        self.settling = true;
+        self.settle_asked = now;
+        self.send(Job::Settle { line, pending }, self.cfg.clone(), None);
+    }
+
+    fn settled(&mut self, line: usize, pending: &journal::Pending, outcome: odoo::Settled) {
+        let Some(entry) = self.journal.get_mut(line).filter(|e| e.pending.as_ref() == Some(pending)) else {
+            return;
+        };
+        let settles = match outcome {
+            odoo::Settled::Unknown => return,
+            odoo::Settled::Applied(added) => {
+                entry.added = added;
+                entry.error = None;
+                entry.pending = None;
+                Vec::new()
+            }
+            odoo::Settled::NotApplied => {
+                entry.pending = None;
+                entry.error = Some(tr("Odoo did not apply the adjustment").into());
+                // A correction that was not made: the lines it corrected
+                // get their button back, it has none.
+                if entry.corrects.is_some() {
+                    entry.settled = true;
+                    std::mem::take(&mut entry.settles)
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        for i in settles {
+            if let Some(line) = self.journal.get_mut(i) {
+                line.settled = false;
+            }
+        }
+        if let Err(e) = journal::save(&self.journal) {
+            self.stock_problem = Some(format!("{} {e:#}", tr("Could not save the journal:")));
+        }
+    }
+
+    fn record(&mut self, entry: journal::Entry) -> usize {
+        self.journal.push(entry);
+        if let Err(e) = journal::save(&self.journal) {
+            self.stock_problem = Some(format!("{} {e:#}", tr("Could not save the journal:")));
+        }
+        self.journal.len() - 1
+    }
+
     fn open_settings(&mut self) {
         if self.settings.is_none() {
             self.settings = Some(Settings::of(&self.cfg));
@@ -325,6 +650,7 @@ impl App {
                         };
                     }
                 }
+                Event::Searched(_) | Event::Categories(_) | Event::BarcodeMade(_) => self.dialog_event(event),
                 Event::FunPrinted | Event::FunFailed(_) => {
                     let failed = matches!(event, Event::FunFailed(_));
                     if failed {
@@ -338,10 +664,15 @@ impl App {
                     }
                 }
                 other => {
-                    if matches!(other, Event::Printed(..) | Event::PrintFailed(..) | Event::Problem(_)) {
+                    let ended = matches!(other, Event::Problem(_) | Event::Unknown(_) | Event::Choose { .. });
+                    if ended || matches!(other, Event::Printed(..) | Event::PrintFailed(..)) {
                         self.queued = self.queued.saturating_sub(1);
                     }
-                    self.busy = (self.queued > 0).then(|| self.printing_text());
+                    self.busy = if self.queued > 0 { Some(self.printing_text()) } else { None };
+                    let adjusting = matches!(other, Event::Adjusted { .. } | Event::AdjustFailed(_));
+                    if self.busy.is_none() && self.adjusting.is_some() && !adjusting {
+                        self.busy = Some(tr("Updating the stock…").into());
+                    }
                     self.apply(ctx, other);
                 }
             }
@@ -350,6 +681,45 @@ impl App {
 
     fn apply(&mut self, ctx: &egui::Context, event: Event) {
         match event {
+            Event::Stock(entry) => {
+                if entry.error.is_some() {
+                    printer::alert();
+                }
+                let product = entry.product_id;
+                self.current = Some(self.record(entry));
+                // Debug aid: with a scan, KRAKITEQUE_JOURNAL opens the journal on it.
+                if self.journal_open && std::env::var_os("KRAKITEQUE_JOURNAL").is_some() {
+                    self.act(Some(Action::ShowInJournal(product)));
+                }
+                // Debug aid: click the line's button once, as soon as it shows.
+                if std::env::var_os("KRAKITEQUE_FIX").is_some_and(|_| self.journal.iter().all(|e| e.corrects.is_none()))
+                    && let Some(i) = self.current
+                    && let Some(fix) = self.journal[i].fix()
+                {
+                    self.fix(vec![i], fix);
+                }
+            }
+            Event::Adjusted { sources, entry } => {
+                self.adjusting = None;
+                for &i in &sources {
+                    if let Some(line) = self.journal.get_mut(i) {
+                        line.settled = true;
+                    }
+                }
+                let new = self.record(entry);
+                if self.current.is_some_and(|i| sources.contains(&i)) {
+                    self.current = Some(new);
+                }
+            }
+            Event::Settled { line, pending, outcome } => {
+                self.settling = false;
+                self.settled(line, &pending, outcome);
+            }
+            Event::AdjustFailed(error) => {
+                printer::alert();
+                self.adjusting = None;
+                self.stock_problem = Some(error);
+            }
             Event::Found(data) => {
                 self.show(ctx, data);
                 self.outcome = Outcome::Ready;
@@ -372,15 +742,36 @@ impl App {
             Event::Problem(message) => {
                 printer::alert();
                 self.shown = None;
+                self.current = None;
+                self.unknown = None;
                 self.outcome = Outcome::Failed(message);
             }
-            Event::Checked(_) | Event::FunPrinted | Event::FunFailed(_) => {}
+            Event::Unknown(code) => {
+                printer::alert();
+                self.shown = None;
+                self.current = None;
+                self.outcome = Outcome::Failed(format!("{} — {code}", tr("Unknown product")));
+                self.unknown = Some(code);
+            }
+            Event::Choose { code, products, total, ambiguous } => self.choose(code, products, total, ambiguous),
+            Event::Checked(_)
+            | Event::FunPrinted
+            | Event::FunFailed(_)
+            | Event::Searched(_)
+            | Event::Categories(_)
+            | Event::BarcodeMade(_) => {}
         }
     }
 
     /// Shows the label as it is sent to the printer.
     fn show(&mut self, ctx: &egui::Context, data: LabelData) {
-        let bitmap = label::render(&data, self.cfg.label.width_mm, self.cfg.label.height_mm, PREVIEW_PX_PER_MM, self.cfg.label.style());
+        let bitmap = label::render(
+            &data,
+            self.cfg.label.width_mm,
+            self.cfg.label.height_mm,
+            PREVIEW_PX_PER_MM,
+            self.cfg.label.style(),
+        );
         let image = egui::ColorImage::from_gray([bitmap.width as usize, bitmap.height as usize], &bitmap.pixels);
         let texture = ctx.load_texture("label", image, egui::TextureOptions::LINEAR);
         self.shown = Some((data, texture));
@@ -389,16 +780,24 @@ impl App {
     fn header(&mut self, ui: &mut egui::Ui) {
         let mut open = false;
         let mut fun = false;
+        let mut journal = false;
         egui::Panel::top("header")
             .frame(Frame::new().fill(NAVY).inner_margin(Margin::symmetric(18, 12)))
             .show_separator_line(false)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(bold("Krakiteque", 22.0).color(Color32::WHITE));
-                    ui.label(RichText::new(tr("Product labels")).size(15.0).color(Color32::from_rgb(0xb8, 0xcb, 0xdc)));
+                    // The subtitle only where the buttons leave it room.
+                    if ui.available_width() > 640.0 {
+                        ui.label(
+                            RichText::new(tr("Product labels")).size(15.0).color(Color32::from_rgb(0xb8, 0xcb, 0xdc)),
+                        );
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let text = RichText::new(format!("⚙  {}", tr("Settings"))).color(Color32::WHITE);
                         open = ui.add(Button::new(text).fill(NAVY_SOFT).stroke(Stroke::NONE)).clicked();
+                        let text = RichText::new(format!("☰  {}", tr("Stock journal"))).color(Color32::WHITE);
+                        journal = ui.add(Button::new(text).fill(NAVY_SOFT).stroke(Stroke::NONE)).clicked();
                         if !fun::DRAWINGS.is_empty() {
                             let text = bold(&format!("★  {}", tr("Fun label")), 15.0).color(Color32::WHITE);
                             fun = ui.add(Button::new(text).fill(OLIVE).stroke(Stroke::NONE)).clicked();
@@ -412,15 +811,25 @@ impl App {
         if fun {
             self.open_fun(ui.ctx());
         }
+        if journal {
+            self.journal_open = true;
+            self.journal_focus = None;
+        }
     }
 
     fn open_fun(&mut self, ctx: &egui::Context) {
         // Decoded once, the first time.
         if self.drawings.is_empty() {
             for drawing in fun::DRAWINGS {
-                let Ok(image) = drawing.decode() else { continue };
+                let Ok(image) = drawing.decode() else {
+                    continue;
+                };
                 let size = [image.width as usize, image.height as usize];
-                let thumbnail = ctx.load_texture(drawing.name_en, egui::ColorImage::from_gray(size, &image.pixels), egui::TextureOptions::LINEAR);
+                let thumbnail = ctx.load_texture(
+                    drawing.name_en,
+                    egui::ColorImage::from_gray(size, &image.pixels),
+                    egui::TextureOptions::LINEAR,
+                );
                 self.drawings.push(Choice { name: drawing.name(), image: Arc::new(image), thumbnail });
             }
         }
@@ -435,8 +844,14 @@ impl App {
             let stale = dialog.preview.as_ref().is_none_or(|(drawn, name, _)| *drawn != i || *name != dialog.name);
             if stale {
                 let art = FunLabel { drawing: self.drawings[i].image.clone(), text: dialog.name.clone() };
-                let bitmap = art.render(self.cfg.label.width_mm, self.cfg.label.height_mm, PREVIEW_PX_PER_MM, self.cfg.label.style());
-                let image = egui::ColorImage::from_gray([bitmap.width as usize, bitmap.height as usize], &bitmap.pixels);
+                let bitmap = art.render(
+                    self.cfg.label.width_mm,
+                    self.cfg.label.height_mm,
+                    PREVIEW_PX_PER_MM,
+                    self.cfg.label.style(),
+                );
+                let image =
+                    egui::ColorImage::from_gray([bitmap.width as usize, bitmap.height as usize], &bitmap.pixels);
                 let texture = ctx.load_texture("fun-label", image, egui::TextureOptions::LINEAR);
                 dialog.preview = Some((i, dialog.name.clone(), texture));
             }
@@ -509,9 +924,10 @@ impl App {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let ready = dialog.selected.is_some() && has_printer && !matches!(dialog.state, FunState::Printing);
-                    let button = Button::new(bold(&format!("★  {}", tr("Print my label!")), 22.0).color(Color32::WHITE))
-                        .fill(OLIVE)
-                        .min_size(Vec2::new(0.0, 56.0));
+                    let button =
+                        Button::new(bold(&format!("★  {}", tr("Print my label!")), 22.0).color(Color32::WHITE))
+                            .fill(OLIVE)
+                            .min_size(Vec2::new(0.0, 56.0));
                     print = ui.add_enabled(ready, button).clicked();
                     close = ui.add(Button::new(bold(tr("Close"), 17.0)).min_size(Vec2::new(0.0, 56.0))).clicked()
                         || ui.input(|i| i.key_pressed(Key::Escape));
@@ -552,12 +968,15 @@ impl App {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(bold(tr("Scan a product"), 18.0).color(NAVY));
-                if let Some(text) = &self.busy {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if search::button(ui) {
+                        self.open_search(String::new(), None);
+                    }
+                    if let Some(text) = &self.busy {
                         ui.label(RichText::new(text).color(MUTED));
                         ui.add(egui::Spinner::new().size(16.0).color(TEAL));
-                    });
-                }
+                    }
+                });
             });
             ui.add_space(4.0);
             let edit = ui.add(
@@ -571,7 +990,7 @@ impl App {
                 self.submit_scan();
             }
             // Keep the field ready for the scanner whatever was clicked last.
-            if self.settings.is_none() && self.fun.is_none() {
+            if self.settings.is_none() && self.fun.is_none() && self.search.is_none() && self.new_barcode.is_none() {
                 edit.request_focus();
             }
 
@@ -584,6 +1003,11 @@ impl App {
                     "Print as soon as a product is scanned. Off: the label is shown first, print it with Enter.",
                 ));
             });
+            let text = format!("{} (+{} {})", tr("Add to the stock at each scan"), self.cfg.copies, tr("per scan"));
+            let text = if self.add_stock { bold(&text, 15.0).color(OLIVE) } else { RichText::new(text) };
+            ui.checkbox(&mut self.add_stock, text).on_hover_text(tr(
+                "For new goods: each scan adds as many items to the stock in Odoo as labels per scan. Off at each start.",
+            ));
             self.paper_line(ui);
         });
     }
@@ -634,7 +1058,8 @@ impl App {
                 Paper::Label(name) => (format!("✔  {} {name} ({size})", tr("Paper from the driver:")), OLIVE),
                 Paper::Custom => (format!("✔  {} ({size})", tr("Custom paper size")), OLIVE),
                 Paper::Default => {
-                    let scaled = tr("The driver has no paper of this size: the label is scaled to the printer's default paper.");
+                    let scaled =
+                        tr("The driver has no paper of this size: the label is scaled to the printer's default paper.");
                     (format!("⚠  {scaled}"), AMBER)
                 }
             }
@@ -681,6 +1106,11 @@ impl App {
                 }
                 Outcome::Failed(message) => {
                     ui.label(bold(&format!("✖  {message}"), 18.0).color(RED));
+                    if let Some(code) = &self.unknown
+                        && primary(ui, &format!("🔍  {}", tr("Search for the product by name"))).clicked()
+                    {
+                        action = Some(Action::Search(code.clone()));
+                    }
                 }
                 Outcome::Printed(copies) => {
                     ui.horizontal(|ui| {
@@ -722,6 +1152,10 @@ impl App {
                     ui.label(RichText::new(message).color(RED));
                 }
             }
+            if let Some((data, _)) = &self.shown {
+                self.stock_banner(ui, &data.name.clone(), &mut action);
+            }
+            self.barcode_warning(ui, &mut action);
             if let Some((data, texture)) = &self.shown {
                 ui.add_space(10.0);
                 ui.vertical_centered(|ui| {
@@ -737,9 +1171,233 @@ impl App {
                         });
                     ui.add_space(6.0);
                     ui.label(RichText::new(describe(data)).color(INK));
+                    let line = self.current.and_then(|i| self.journal.get(i)).filter(|e| e.name == data.name);
+                    if let Some(line) = line {
+                        // Two buttons, centred under the label.
+                        let width = 2.0 * 190.0;
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(width, 34.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                if line.template_id > 0 {
+                                    open_in_odoo(ui, &self.cfg.odoo, line.template_id);
+                                }
+                                if ui.button(format!("☰  {}", tr("See in the journal"))).clicked() {
+                                    action = Some(Action::ShowInJournal(line.product_id));
+                                }
+                            },
+                        );
+                        new_barcode::button(ui, data, line.product_id, &mut action);
+                    }
                 });
             }
         });
+        self.act(action);
+    }
+
+    /// What the scan did to the stock, said plainly, with the one button
+    /// that does the opposite.
+    fn stock_banner(&self, ui: &mut egui::Ui, name: &str, action: &mut Option<Action>) {
+        let Some(i) = self.current else { return };
+        let Some(entry) = self.journal.get(i).filter(|e| e.name == name) else {
+            return;
+        };
+        let (text, colour, fill) = if entry.before.is_none() {
+            (tr("Stock not tracked in Odoo for this product.").to_string(), MUTED, PAGE)
+        } else if entry.pending.is_some() {
+            let text = tr("Odoo did not answer: checking whether the stock changed…");
+            (format!("⏳  {text}"), AMBER, AMBER_BG)
+        } else if let Some(error) = &entry.error {
+            (format!("✖  {} {error}", tr("Stock not changed:")), RED, RED_BG)
+        } else if entry.added > 0.0 {
+            (format!("✔  {} {}", tr("Stock added:"), entry.stock_text()), OLIVE, OLIVE_BG)
+        } else if entry.added < 0.0 {
+            (format!("↩  {} {}", tr("Addition undone, stock:"), entry.stock_text()), NAVY, PAGE)
+        } else {
+            (format!("{} {}", tr("Stock:"), entry.stock_text()), NAVY, PAGE)
+        };
+        ui.add_space(8.0);
+        Frame::new()
+            .fill(fill)
+            .stroke(Stroke::new(1.0, colour))
+            .corner_radius(8)
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let fix = entry.fix().zip(entry.fix_text());
+                        self.fix_button(ui, &[i], fix, action);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(Label::new(bold(&text, 17.0).color(colour)).wrap());
+                        });
+                    });
+                });
+                // Scanned more than once over the journal's period: the total.
+                let groups = journal::groups(&self.journal, self.since(), &Client::identity(&self.cfg.odoo));
+                if let Some(group) =
+                    groups.iter().find(|g| g.product_id == entry.product_id && g.scans(&self.journal) > 1)
+                {
+                    let period =
+                        JOURNAL_SPANS.iter().find(|(h, _)| *h == self.journal_hours).map_or("", |(_, text)| tr(text));
+                    let total = format!(
+                        "{} {period} : {} ({})",
+                        tr("For this product, over"),
+                        group.stock_text(),
+                        scans(group.scans(&self.journal))
+                    );
+                    ui.label(RichText::new(total).color(MUTED));
+                }
+                if let Some(problem) = &self.stock_problem {
+                    ui.label(RichText::new(format!("✖  {problem}")).color(RED));
+                }
+            });
+    }
+
+    /// The one button of journal lines, saying what it will do.
+    fn fix_button(&self, ui: &mut egui::Ui, lines: &[usize], fix: Option<(Fix, String)>, action: &mut Option<Action>) {
+        let Some((fix, text)) = fix else { return };
+        if self.adjusting.as_deref() == Some(lines) {
+            ui.add(egui::Spinner::new().size(16.0).color(TEAL));
+            return;
+        }
+        let button = ui.add_enabled(self.adjusting.is_none(), Button::new(bold(&text, 14.5).color(NAVY)));
+        if button.clicked() {
+            *action = Some(Action::Fix(lines.to_vec(), fix));
+        }
+    }
+
+    /// The start of the journal's period.
+    fn since(&self) -> i64 {
+        self.journal_hours.map_or(i64::MIN, |hours| journal::Entry::now() - hours * 3600)
+    }
+
+    /// Every scan and what it did to the stock, newest first, each line with
+    /// its button.
+    fn journal_dialog(&mut self, ctx: &egui::Context) {
+        if !self.journal_open {
+            return;
+        }
+        let (mut action, mut close) = (None, false);
+        let width = (ctx.content_rect().width() - 2.0 * 24.0 - 40.0).clamp(320.0, 760.0);
+        let height = (ctx.content_rect().height() - 220.0).max(200.0);
+        egui::Modal::new(egui::Id::new("journal")).frame(card(CARD, LINE).inner_margin(Margin::same(22))).show(
+            ctx,
+            |ui| {
+                ui.set_width(width);
+                ui.horizontal(|ui| {
+                    ui.label(bold(tr("Stock journal"), 22.0).color(NAVY));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        close = primary(ui, tr("Close")).clicked()
+                    });
+                });
+                ui.label(
+                    RichText::new(tr("Every scan and what it did to the stock in Odoo, newest first.")).color(MUTED),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tr("Since:")).color(MUTED));
+                    for (hours, text) in JOURNAL_SPANS {
+                        let chosen = self.journal_hours == *hours;
+                        let text = if chosen {
+                            bold(tr(text), 15.0).color(Color32::WHITE)
+                        } else {
+                            RichText::new(tr(text)).color(NAVY)
+                        };
+                        let button =
+                            Button::new(text).fill(if chosen { NAVY } else { Color32::from_rgb(0xe8, 0xec, 0xf1) });
+                        if ui.add(button).clicked() {
+                            self.journal_hours = *hours;
+                            self.journal_page = 0;
+                        }
+                    }
+                });
+                let groups = journal::groups(&self.journal, self.since(), &Client::identity(&self.cfg.odoo));
+                if let Some(problem) = &self.stock_problem {
+                    ui.label(RichText::new(format!("✖  {problem}")).color(RED));
+                }
+                let pages = groups.len().div_ceil(JOURNAL_PAGE).max(1);
+                if std::mem::take(&mut self.journal_jump)
+                    && let Some(at) = groups.iter().position(|g| Some(g.product_id) == self.journal_focus)
+                {
+                    self.journal_page = at / JOURNAL_PAGE;
+                }
+                self.journal_page = self.journal_page.min(pages - 1);
+                let page = self.journal_page;
+                if pages > 1 {
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(page > 0, Button::new(format!("◀  {}", tr("Previous")))).clicked() {
+                            self.journal_page -= 1;
+                        }
+                        ui.label(RichText::new(format!("{} {} / {pages}", tr("Page"), page + 1)).color(INK));
+                        if ui.add_enabled(page + 1 < pages, Button::new(format!("{}  ▶", tr("Next")))).clicked() {
+                            self.journal_page += 1;
+                        }
+                        ui.label(RichText::new(format!("·  {} {}", groups.len(), tr("products"))).color(MUTED));
+                    });
+                }
+                ui.add_space(6.0);
+                if groups.is_empty() {
+                    ui.label(RichText::new(tr("Nothing in the journal for this period.")).color(MUTED));
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(height)
+                    .min_scrolled_height(height.min(480.0))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for group in groups.iter().skip(page * JOURNAL_PAGE).take(JOURNAL_PAGE) {
+                            ui.add(egui::Separator::default().spacing(6.0));
+                            let focused = Some(group.product_id) == self.journal_focus;
+                            // The product the journal was opened for stands out.
+                            let frame = if focused {
+                                Frame::new()
+                                    .fill(AMBER_BG)
+                                    .stroke(Stroke::new(1.0, AMBER))
+                                    .corner_radius(6)
+                                    .inner_margin(Margin::symmetric(8, 6))
+                            } else {
+                                Frame::new().inner_margin(Margin::symmetric(8, 0))
+                            };
+                            frame.show(ui, |ui| {
+                                // The name on its own line, the stock and the buttons under it.
+                                ui.add(Label::new(bold(&group.name, 15.5).color(INK)).truncate());
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if group.template_id > 0 {
+                                            open_in_odoo(ui, &self.cfg.odoo, group.template_id);
+                                        }
+                                        self.fix_button(
+                                            ui,
+                                            &group.lines,
+                                            group.fix().zip(group.fix_text()),
+                                            &mut action,
+                                        );
+                                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                            ui.add(Label::new(group_line(group)).truncate());
+                                        });
+                                    });
+                                });
+                                // Each scan of the product, on demand.
+                                let title = format!("{} : {}", tr("Detail"), scans(group.scans(&self.journal)));
+                                egui::CollapsingHeader::new(RichText::new(title).color(MUTED).size(13.0))
+                                    .id_salt(("journal", group.product_id))
+                                    .default_open(focused)
+                                    .show(ui, |ui| {
+                                        for &i in group.lines.iter().rev() {
+                                            let entry = &self.journal[i];
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new(entry.when()).color(MUTED).size(13.0));
+                                                ui.label(journal_line(entry).size(13.5));
+                                            });
+                                        }
+                                    });
+                            });
+                        }
+                    });
+            },
+        );
+        if close || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.journal_open = false;
+        }
         self.act(action);
     }
 
@@ -783,118 +1441,165 @@ impl App {
                 let data = self.history[i].data.clone();
                 self.queue_print(data);
             }
+            Some(Action::Fix(lines, fix)) => self.fix(lines, fix),
+            Some(Action::ShowInJournal(product)) => {
+                self.journal_open = true;
+                self.journal_focus = Some(product);
+                self.journal_jump = true;
+            }
+            Some(Action::Search(words)) => self.open_search(words, None),
+            Some(Action::NewBarcode(product_id, data)) => self.open_new_barcode(product_id, data),
             None => {}
         }
     }
 
     fn settings_dialog(&mut self, ctx: &egui::Context) {
-        let Some(settings) = &mut self.settings else { return };
+        let Some(settings) = &mut self.settings else {
+            return;
+        };
         let (mut save, mut cancel, mut check, mut test) = (false, false, false, false);
         let printer = self.cfg.printer.clone();
-        egui::Modal::new(egui::Id::new("settings")).frame(card(CARD, LINE).inner_margin(Margin::same(22))).show(ctx, |ui| {
-            ui.set_width(500.0);
-            ui.label(bold(tr("Settings"), 22.0).color(NAVY));
-            ui.add_space(10.0);
+        egui::Modal::new(egui::Id::new("settings")).frame(card(CARD, LINE).inner_margin(Margin::same(22))).show(
+            ctx,
+            |ui| {
+                ui.set_width(500.0);
+                ui.label(bold(tr("Settings"), 22.0).color(NAVY));
+                ui.add_space(10.0);
 
-            section(ui, "Odoo");
-            egui::Grid::new("odoo").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
-                ui.label(tr("Odoo address"));
-                ui.add_sized(FIELD, TextEdit::singleline(&mut settings.odoo.url).hint_text("https://www.example.com"));
-                ui.end_row();
-                ui.label(tr("API key"));
-                ui.add_sized(FIELD, TextEdit::singleline(&mut settings.odoo.api_key).password(true))
-                    .on_hover_text(tr("In Odoo: My profile → Account security → New API key"));
-                ui.end_row();
-                ui.label(tr("Language of the names"));
-                language_choice(ui, &mut settings.odoo.lang);
-                ui.end_row();
-                ui.label(tr("Database (optional)"));
-                ui.add_sized(FIELD, TextEdit::singleline(&mut settings.odoo.database));
-                ui.end_row();
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                check = ui.add_enabled(settings.odoo.is_complete(), Button::new(tr("Test the connection"))).clicked();
-                match &settings.check {
-                    Check::NotRun => {}
-                    Check::Running => {
-                        ui.add(egui::Spinner::new().color(TEAL));
-                        ui.label(RichText::new(tr("Testing…")).color(MUTED));
-                    }
-                    Check::Passed(count) => {
-                        let text = format!("✔  {} — {count} {}", tr("Connected"), tr("products visible"));
-                        ui.label(RichText::new(text).color(OLIVE));
-                    }
-                    Check::Failed(message) => {
-                        ui.add(Label::new(RichText::new(format!("✖  {message}")).color(RED)).wrap());
-                    }
-                }
-            });
-
-            ui.add_space(16.0);
-            section(ui, tr("Label"));
-            ui.horizontal(|ui| {
-                ui.label(tr("Width"));
-                ui.add(egui::DragValue::new(&mut settings.width_mm).range(15.0..=150.0).speed(1.0).fixed_decimals(0).suffix(" mm"));
-                ui.add_space(8.0);
-                ui.label(tr("Height"));
-                ui.add(egui::DragValue::new(&mut settings.height_mm).range(10.0..=150.0).speed(1.0).fixed_decimals(0).suffix(" mm"));
-                ui.add_space(8.0);
-                if ui.button("57 × 32").on_hover_text("Dymo 11354").clicked() {
-                    let standard = LabelConfig::default();
-                    (settings.width_mm, settings.height_mm) = (standard.width_mm, standard.height_mm);
-                }
-            });
-            ui.checkbox(&mut settings.logo, tr("Shop logo on the label"));
-            ui.checkbox(&mut settings.rotate, tr("Turn the label a quarter turn")).on_hover_text(tr(
-                "When the label comes out sideways and cut off: some drivers feed it the other way round.",
-            ));
-
-            ui.add_space(16.0);
-            section(ui, tr("Printer"));
-            ui.horizontal(|ui| {
-                let name = if printer.is_empty() { "—".to_string() } else { display(&printer) };
-                ui.label(RichText::new(name).color(INK));
-                test = ui.add_enabled(!printer.is_empty(), Button::new(tr("Print a test label"))).clicked();
-            });
-            // The roll's paper: picking it also sets the label's size.
-            ui.horizontal(|ui| {
-                ui.label(tr("Paper (the roll's)"));
-                let shown = if settings.paper.is_empty() { tr("Automatic").to_string() } else { settings.paper.clone() };
-                egui::ComboBox::from_id_salt("paper").selected_text(shown).width(300.0).height(360.0).show_ui(ui, |ui| {
-                    // Type a number, the list keeps what matches.
-                    let search = ui.add(
-                        TextEdit::singleline(&mut settings.paper_search).hint_text(tr("Type to search…")).desired_width(f32::INFINITY),
+                section(ui, "Odoo");
+                egui::Grid::new("odoo").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
+                    ui.label(tr("Odoo address"));
+                    ui.add_sized(
+                        FIELD,
+                        TextEdit::singleline(&mut settings.odoo.url).hint_text("https://www.example.com"),
                     );
-                    if !search.has_focus() {
-                        search.request_focus();
-                    }
-                    ui.separator();
-                    let wanted = settings.paper_search.trim().to_lowercase();
-                    if wanted.is_empty() {
-                        ui.selectable_value(&mut settings.paper, String::new(), tr("Automatic"));
-                    }
-                    for (name, size) in settings.papers.iter().filter(|(name, _)| name.to_lowercase().contains(&wanted)) {
-                        let text = format!("{name}  —  {} × {} mm", mm(size.0.min(size.1)), mm(size.0.max(size.1)));
-                        if ui.selectable_label(settings.paper == *name, text).clicked() {
-                            settings.paper = name.clone();
-                            // The label lies along the roll: long side first.
-                            settings.width_mm = size.0.max(size.1).round();
-                            settings.height_mm = size.0.min(size.1).round();
+                    ui.end_row();
+                    ui.label(tr("API key"));
+                    ui.add_sized(FIELD, TextEdit::singleline(&mut settings.odoo.api_key).password(true))
+                        .on_hover_text(tr("In Odoo: My profile → Account security → New API key"));
+                    ui.end_row();
+                    ui.label(tr("Language of the names"));
+                    language_choice(ui, &mut settings.odoo.lang);
+                    ui.end_row();
+                    ui.label(tr("Database (optional)"));
+                    ui.add_sized(FIELD, TextEdit::singleline(&mut settings.odoo.database));
+                    ui.end_row();
+                    ui.label(tr("Barcode prefix"));
+                    ui.add_sized(FIELD, TextEdit::singleline(&mut settings.odoo.barcode_prefix).char_limit(10))
+                        .on_hover_text(tr(
+                            "Start of the barcodes Krakiteque makes: digits for standard EAN-13 codes (040, 045 to 049), letters for the shop's own (SHOP)",
+                        ));
+                    ui.end_row();
+                    ui.label("");
+                    new_barcode::prefix_hint(ui, &settings.odoo.barcode_prefix);
+                    ui.end_row();
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    check =
+                        ui.add_enabled(settings.odoo.is_complete(), Button::new(tr("Test the connection"))).clicked();
+                    match &settings.check {
+                        Check::NotRun => {}
+                        Check::Running => {
+                            ui.add(egui::Spinner::new().color(TEAL));
+                            ui.label(RichText::new(tr("Testing…")).color(MUTED));
+                        }
+                        Check::Passed(count) => {
+                            let text = format!("✔  {} — {count} {}", tr("Connected"), tr("products visible"));
+                            ui.label(RichText::new(text).color(OLIVE));
+                        }
+                        Check::Failed(message) => {
+                            ui.add(Label::new(RichText::new(format!("✖  {message}")).color(RED)).wrap());
                         }
                     }
                 });
-            });
 
-            ui.add_space(16.0);
-            let file = format!("{} {}", tr("Settings file:"), config::path().display());
-            ui.label(RichText::new(file).size(12.0).color(MUTED));
-            ui.add_space(12.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                save = primary(ui, tr("Save")).clicked();
-                cancel = ui.button(tr("Cancel")).clicked() || ui.input(|i| i.key_pressed(Key::Escape));
-            });
-        });
+                ui.add_space(16.0);
+                section(ui, tr("Label"));
+                ui.horizontal(|ui| {
+                    ui.label(tr("Width"));
+                    ui.add(
+                        egui::DragValue::new(&mut settings.width_mm)
+                            .range(15.0..=150.0)
+                            .speed(1.0)
+                            .fixed_decimals(0)
+                            .suffix(" mm"),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(tr("Height"));
+                    ui.add(
+                        egui::DragValue::new(&mut settings.height_mm)
+                            .range(10.0..=150.0)
+                            .speed(1.0)
+                            .fixed_decimals(0)
+                            .suffix(" mm"),
+                    );
+                    ui.add_space(8.0);
+                    if ui.button("57 × 32").on_hover_text("Dymo 11354").clicked() {
+                        let standard = LabelConfig::default();
+                        (settings.width_mm, settings.height_mm) = (standard.width_mm, standard.height_mm);
+                    }
+                });
+                ui.checkbox(&mut settings.logo, tr("Shop logo on the label"));
+                ui.checkbox(&mut settings.rotate, tr("Turn the label a quarter turn")).on_hover_text(tr(
+                    "When the label comes out sideways and cut off: some drivers feed it the other way round.",
+                ));
+
+                ui.add_space(16.0);
+                section(ui, tr("Printer"));
+                ui.horizontal(|ui| {
+                    let name = if printer.is_empty() { "—".to_string() } else { display(&printer) };
+                    ui.label(RichText::new(name).color(INK));
+                    test = ui.add_enabled(!printer.is_empty(), Button::new(tr("Print a test label"))).clicked();
+                });
+                // The roll's paper: picking it also sets the label's size.
+                ui.horizontal(|ui| {
+                    ui.label(tr("Paper (the roll's)"));
+                    let shown =
+                        if settings.paper.is_empty() { tr("Automatic").to_string() } else { settings.paper.clone() };
+                    egui::ComboBox::from_id_salt("paper").selected_text(shown).width(300.0).height(360.0).show_ui(
+                        ui,
+                        |ui| {
+                            // Type a number, the list keeps what matches.
+                            let search = ui.add(
+                                TextEdit::singleline(&mut settings.paper_search)
+                                    .hint_text(tr("Type to search…"))
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if !search.has_focus() {
+                                search.request_focus();
+                            }
+                            ui.separator();
+                            let wanted = settings.paper_search.trim().to_lowercase();
+                            if wanted.is_empty() {
+                                ui.selectable_value(&mut settings.paper, String::new(), tr("Automatic"));
+                            }
+                            for (name, size) in
+                                settings.papers.iter().filter(|(name, _)| name.to_lowercase().contains(&wanted))
+                            {
+                                let text =
+                                    format!("{name}  —  {} × {} mm", mm(size.0.min(size.1)), mm(size.0.max(size.1)));
+                                if ui.selectable_label(settings.paper == *name, text).clicked() {
+                                    settings.paper = name.clone();
+                                    // The label lies along the roll: long side first.
+                                    settings.width_mm = size.0.max(size.1).round();
+                                    settings.height_mm = size.0.min(size.1).round();
+                                }
+                            }
+                        },
+                    );
+                });
+
+                ui.add_space(16.0);
+                let file = format!("{} {}", tr("Settings file:"), config::path().display());
+                ui.label(RichText::new(file).size(12.0).color(MUTED));
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    save = primary(ui, tr("Save")).clicked();
+                    cancel = ui.button(tr("Cancel")).clicked() || ui.input(|i| i.key_pressed(Key::Escape));
+                });
+            },
+        );
 
         // What the dialog holds, as a configuration to try or to keep.
         let mut tried = self.cfg.clone();
@@ -934,7 +1639,8 @@ impl App {
         if let Some(image) = shot {
             let rgba: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_array()).collect();
             let saved = std::fs::File::create(path).map_err(anyhow::Error::from).and_then(|file| {
-                let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), image.size[0] as u32, image.size[1] as u32);
+                let mut encoder =
+                    png::Encoder::new(std::io::BufWriter::new(file), image.size[0] as u32, image.size[1] as u32);
                 encoder.set_color(png::ColorType::Rgba);
                 encoder.write_header()?.write_image_data(&rgba)?;
                 Ok(())
@@ -943,7 +1649,11 @@ impl App {
                 eprintln!("krakiteque: snapshot: {e:#}");
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if ui.input(|i| i.time) >= 4.0 && self.busy.is_none() {
+        } else if ui.input(|i| i.time) >= 4.0
+            && self.busy.is_none()
+            && self.adjusting.is_none()
+            && !self.dialog_working()
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
@@ -970,7 +1680,8 @@ impl Settings {
 /// "30336", "11354" before "30252"), then by name.
 fn sorted_papers(mut papers: Vec<(String, (f32, f32))>) -> Vec<(String, (f32, f32))> {
     fn key(name: &str) -> (u64, String) {
-        let digits: String = name.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
+        let digits: String =
+            name.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
         (digits.parse().unwrap_or(u64::MAX), name.to_lowercase())
     }
     papers.sort_by_key(|(name, _)| key(name));
@@ -1008,7 +1719,8 @@ fn language_choice(ui: &mut egui::Ui, lang: &mut String) {
     if !choices.iter().any(|(code, _)| code == lang.as_str()) {
         choices.push((lang.clone(), lang.clone()));
     }
-    let selected = choices.iter().find(|(code, _)| code == lang.as_str()).map(|(_, name)| name.clone()).unwrap_or_default();
+    let selected =
+        choices.iter().find(|(code, _)| code == lang.as_str()).map(|(_, name)| name.clone()).unwrap_or_default();
     egui::ComboBox::from_id_salt("lang").selected_text(selected).width(FIELD[0]).show_ui(ui, |ui| {
         for (code, name) in choices {
             ui.selectable_value(lang, code, name);
@@ -1020,6 +1732,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.receive(&ctx);
+        self.settle_pending(&ctx);
         self.header(ui);
         egui::CentralPanel::default().frame(Frame::new().fill(PAGE).inner_margin(Margin::same(16))).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -1033,6 +1746,9 @@ impl eframe::App for App {
         });
         self.settings_dialog(&ctx);
         self.fun_dialog(&ctx);
+        self.journal_dialog(&ctx);
+        self.search_dialog(&ctx);
+        self.new_barcode_dialog(&ctx);
         self.refresh_paper(false);
         self.snapshot_step(ui);
         if self.cfg != self.saved {
@@ -1116,6 +1832,70 @@ fn display(printer: &str) -> String {
 
 fn mm(value: f32) -> String {
     if value.fract() == 0.0 { format!("{value:.0}") } else { format!("{value:.1}") }
+}
+
+/// Opens the product's form in Odoo, in the browser: Point of Sale ›
+/// Products, the back office, not the till.
+fn open_in_odoo(ui: &mut egui::Ui, odoo: &OdooConfig, template_id: i64) {
+    let base = odoo.url.trim().trim_end_matches('/');
+    let url = format!("{base}/odoo/action-point_of_sale.product_template_action_pos_product/{template_id}");
+    let button = ui
+        .button(format!("↗  {}", tr("Open in Odoo")))
+        .on_hover_text(tr("The product's form in Odoo (Point of Sale › Products), in the browser"));
+    if button.clicked() {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+    }
+}
+
+/// "1 scan", "3 scans".
+fn scans(count: usize) -> String {
+    format!("{count} {}", if count == 1 { tr("scan") } else { tr("scans") })
+}
+
+/// A product's total over the period, in the colour of what happened.
+fn group_line(group: &journal::Group) -> RichText {
+    if group.uncertain {
+        let text = format!("{} {}  ⏳ {}", tr("Stock:"), group.stock_text(), tr("checking with Odoo…"));
+        return bold(&text, 15.0).color(AMBER);
+    }
+    let colour = if group.added > 0.0 {
+        OLIVE
+    } else if group.added < 0.0 {
+        NAVY
+    } else {
+        MUTED
+    };
+    let text = format!("{} {}", tr("Stock:"), group.stock_text());
+    bold(&text, 15.0).color(colour)
+}
+
+/// A journal line's stock, in the colour of what happened.
+fn journal_line(entry: &journal::Entry) -> RichText {
+    let mut text = format!("{} {}", tr("Stock:"), entry.stock_text());
+    let colour = if entry.pending.is_some() {
+        text = format!("{text} — {}", tr("Odoo did not answer, checking…"));
+        AMBER
+    } else if entry.error.is_some() {
+        text = format!("{text} — {} {}", tr("not changed:"), entry.error.as_deref().unwrap_or_default());
+        RED
+    } else if entry.added > 0.0 {
+        OLIVE
+    } else if entry.added < 0.0 {
+        NAVY
+    } else {
+        MUTED
+    };
+    let note = match (entry.added, entry.corrects.is_some(), entry.settled) {
+        (a, _, _) if a < 0.0 => Some(tr("undo")),
+        (a, true, _) if a > 0.0 => Some(tr("added afterwards")),
+        (a, _, true) if a > 0.0 => Some(tr("undone below")),
+        (_, _, true) => Some(tr("added below")),
+        _ => None,
+    };
+    if let Some(note) = note {
+        text = format!("{text}  ({note})");
+    }
+    bold(&text, 15.0).color(colour)
 }
 
 fn describe(data: &LabelData) -> String {

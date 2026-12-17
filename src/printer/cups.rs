@@ -19,7 +19,9 @@ fn lpstat(arg: &str) -> Option<String> {
 }
 
 pub fn list() -> Vec<String> {
-    lpstat("-e").map(|out| out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default()
+    lpstat("-e")
+        .map(|out| out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default()
 }
 
 pub fn default_printer() -> Option<String> {
@@ -30,7 +32,8 @@ pub fn default_printer() -> Option<String> {
 
 /// Page sizes of the printer's driver, and whether it takes custom sizes.
 fn page_sizes(printer: &str) -> (Vec<String>, bool) {
-    let Ok(output) = Command::new("lpoptions").args(["-p", printer, "-l"]).env("LC_ALL", "C").stderr(Stdio::null()).output()
+    let Ok(output) =
+        Command::new("lpoptions").args(["-p", printer, "-l"]).env("LC_ALL", "C").stderr(Stdio::null()).output()
     else {
         return (Vec::new(), false);
     };
@@ -54,7 +57,10 @@ fn page_sizes(printer: &str) -> (Vec<String>, bool) {
 
 pub fn papers(printer: &str) -> Vec<(String, (f32, f32))> {
     let (sizes, _) = page_sizes(printer);
-    sizes.into_iter().filter_map(|s| media::cups_size(&s).filter(|size| super::is_label(*size)).map(|size| (s, size))).collect()
+    sizes
+        .into_iter()
+        .filter_map(|s| media::cups_size(&s).filter(|size| super::is_label(*size)).map(|size| (s, size)))
+        .collect()
 }
 
 pub fn paper(printer: &str, label: &LabelConfig) -> Paper {
@@ -78,8 +84,11 @@ pub fn print(printer: &str, art: &dyn Artwork, label: &LabelConfig, copies: u32)
     } else {
         pdf::single_page(&bitmap, label.width_mm, label.height_mm)
     };
-    let path = std::env::temp_dir()
-        .join(format!("krakiteque-{}-{}.pdf", std::process::id(), JOBS.fetch_add(1, Ordering::Relaxed)));
+    let path = std::env::temp_dir().join(format!(
+        "krakiteque-{}-{}.pdf",
+        std::process::id(),
+        JOBS.fetch_add(1, Ordering::Relaxed)
+    ));
     std::fs::write(&path, document).with_context(|| format!("{}", path.display()))?;
 
     let mut lp = Command::new("lp");
