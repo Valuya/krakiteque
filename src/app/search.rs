@@ -252,11 +252,9 @@ impl App {
         let suppliers = lists.map_or(&[][..], |l| l.suppliers.as_slice());
         let fields = lists.map(|l| l.fields).unwrap_or_default();
         let top_price = lists.map_or(0.0, |l| l.top_price);
-        // The rows of the other criteria take room from the list.
-        let more_rows =
-            5 + [fields.stock, fields.pos, fields.website, !suppliers.is_empty()].iter().filter(|f| **f).count();
-        let more_height = if dialog.more { more_rows as f32 * 42.0 + 30.0 } else { 0.0 };
-        let height = (ctx.content_rect().height() - 470.0 - more_height).max(160.0);
+        // The dialog's height, the window allowing: its margins and a gap
+        // around it taken away.
+        let room = ctx.content_rect().height() - 2.0 * 22.0 - 2.0 * 16.0;
         if lists.is_some() {
             search |= std::mem::take(&mut dialog.run);
             if std::mem::take(&mut dialog.calendar) {
@@ -267,6 +265,8 @@ impl App {
             ctx,
             |ui| {
                 ui.set_width(width);
+                // Where the dialog starts: what is shown takes room from there.
+                let top = ui.cursor().top();
                 ui.horizontal(|ui| {
                     ui.label(bold(tr("Find a product"), 22.0).color(NAVY));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -385,9 +385,14 @@ impl App {
                     });
                 });
                 if dialog.more {
-                    let (now, lost) = more_criteria(ui, dialog, fields, suppliers, width);
-                    search |= now;
-                    enter |= lost;
+                    // Room left for the list, at least a few rows of it: past
+                    // that, the other criteria scroll.
+                    let left = room - (ui.cursor().top() - top) - 40.0 - 3.0 * 70.0;
+                    egui::ScrollArea::vertical().id_salt("more-criteria").max_height(left.max(90.0)).show(ui, |ui| {
+                        let (now, lost) = more_criteria(ui, dialog, fields, suppliers, width);
+                        search |= now;
+                        enter |= lost;
+                    });
                 }
                 search |= enter && ui.input(|i| i.key_pressed(Key::Enter));
                 ui.add_space(4.0);
@@ -425,6 +430,7 @@ impl App {
                             });
                         });
                         // Room for the rows, the window allowing.
+                        let height = (room - (ui.cursor().top() - top)).max(70.0);
                         let rows = (found.products.len() as f32 * 70.0).min(height);
                         egui::ScrollArea::vertical()
                             .max_height(height)

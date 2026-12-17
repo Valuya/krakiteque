@@ -1,7 +1,7 @@
 //! The search dialog's pickers: a price range on one slider, periods with
 //! quick buttons and calendars, and rows of choices.
 
-use chrono::{DateTime, Datelike, Days, Local, Months, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Days, Local, Months, NaiveDate, TimeDelta, TimeZone, Utc};
 use eframe::egui::{
     self, Align2, Button, Color32, CornerRadius, FontId, Id, Popup, PopupCloseBehavior, RichText, Sense, Stroke,
     TextEdit, Vec2,
@@ -151,11 +151,17 @@ impl Period {
     pub fn bounds(&self, now: DateTime<Local>) -> (Option<String>, Option<String>) {
         let odoo = |time: DateTime<Utc>| time.format("%Y-%m-%d %H:%M:%S").to_string();
         if let Some(days) = self.days {
-            return (now.checked_sub_days(Days::new(days.into())).map(|t| odoo(t.to_utc())), None);
+            // N times 24 hours, whatever the clocks did meanwhile.
+            return (Some(odoo(now.to_utc() - TimeDelta::days(days.into()))), None);
         }
         let today = now.date_naive();
-        let midnight =
-            |day: NaiveDate| Local.from_local_datetime(&day.and_hms_opt(0, 0, 0)?).earliest().map(|t| odoo(t.to_utc()));
+        // A day's start: midnight, or the first hour after it where clocks
+        // skip midnight.
+        let midnight = |day: NaiveDate| {
+            (0..3)
+                .find_map(|hour| Local.from_local_datetime(&day.and_hms_opt(hour, 0, 0)?).earliest())
+                .map(|t| odoo(t.to_utc()))
+        };
         let from = date(&self.from, today).and_then(midnight);
         // Up to the end of that day.
         let to = date(&self.to, today).and_then(|day| day.succ_opt()).and_then(midnight);
@@ -403,6 +409,11 @@ mod tests {
         };
         let week = Period { days: Some(7), ..Period::default() };
         assert_eq!(week.bounds(now), (Some(utc("2026-12-10 15:30:00")), None));
+        // Over a change of the clocks: still 24 hours, never no bound (02:30
+        // on 29 March 2026 does not exist in Brussels).
+        let day = Period { days: Some(1), ..Period::default() };
+        let spring = Utc.with_ymd_and_hms(2026, 3, 30, 0, 30, 0).unwrap().with_timezone(&Local);
+        assert_eq!(day.bounds(spring), (Some("2026-03-29 00:30:00".into()), None));
         let range = Period { from: "1/12".into(), to: "2/12/2026".into(), ..Period::default() };
         assert_eq!(range.bounds(now), (Some(utc("2026-12-01 00:00:00")), Some(utc("2026-12-03 00:00:00"))));
         let open = Period { to: "2/12".into(), ..Period::default() };
