@@ -37,14 +37,29 @@ pub struct Entry {
     /// Why the stock could not be changed, when it was asked.
     #[serde(default)]
     pub error: Option<String>,
-    /// Odoo did not answer the change: it may have been made. No button,
-    /// so that it is never made twice: check in Odoo.
+    /// Odoo did not answer the change: whether it was made is checked
+    /// again until it is known. No button meanwhile, so that it is never
+    /// made twice.
     #[serde(default)]
-    pub uncertain: bool,
+    pub pending: Option<Pending>,
+    /// For a correction: the lines it settled, to give them their button
+    /// back if it turns out not to have been made.
+    #[serde(default)]
+    pub settles: Vec<usize>,
     /// The Odoo database the line belongs to (`Client::identity`): the same
     /// product id is another product elsewhere.
     #[serde(default)]
     pub odoo: String,
+}
+
+/// An adjustment Odoo did not answer: its count, and the reference its
+/// stock move would have.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Pending {
+    pub quant: i64,
+    pub reference: String,
+    /// When it was asked, in seconds since 1970 (UTC).
+    pub since: i64,
 }
 
 /// What the one button of a line does.
@@ -81,7 +96,7 @@ impl Entry {
     /// The button this line offers, if any: the latest line of a chain only,
     /// and only for products whose stock is tracked.
     pub fn fix(&self) -> Option<Fix> {
-        if self.settled || self.uncertain || self.before.is_none() {
+        if self.settled || self.pending.is_some() || self.before.is_none() {
             return None;
         }
         Some(if self.added > 0.0 { Fix::Undo(self.added) } else { Fix::Add(self.count) })
@@ -209,7 +224,7 @@ pub fn groups(entries: &[Entry], since: i64, odoo: &str) -> Vec<Group> {
         }
         group.time = entry.time;
         group.undone |= entry.added < 0.0;
-        group.uncertain |= entry.uncertain;
+        group.uncertain |= entry.pending.is_some();
     }
     groups.sort_by_key(|g| std::cmp::Reverse(g.time));
     groups
@@ -271,7 +286,8 @@ mod tests {
             corrects: None,
             settled: false,
             error: None,
-            uncertain: false,
+            pending: None,
+            settles: Vec::new(),
             odoo: "https://shop|db".into(),
         }
     }
@@ -335,7 +351,8 @@ mod tests {
 
     #[test]
     fn maybe_applied_changes_have_no_button() {
-        let unsure = Entry { uncertain: true, error: Some("timeout".into()), ..entry(Some(3.0), 0.0) };
+        let pending = Pending { quant: 1, reference: "Krakiteque ABC123".into(), since: 0 };
+        let unsure = Entry { pending: Some(pending), error: Some("timeout".into()), ..entry(Some(3.0), 0.0) };
         assert_eq!(unsure.fix(), None, "never offer to make it twice");
         let groups = groups(&[entry(Some(3.0), 2.0), unsure], 0, "https://shop|db");
         assert_eq!(groups[0].fix(), None);

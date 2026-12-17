@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::config::OdooConfig;
 use crate::i18n::tr;
+use crate::journal::{Entry, Pending};
 use crate::label::{LabelData, Price};
 use crate::own_barcode::Scheme;
 
@@ -23,20 +24,39 @@ struct CallError {
 pub enum AdjustError {
     /// For sure: nothing was changed.
     NotApplied(anyhow::Error),
-    /// Odoo did not answer the call that changes the stock: it may have.
-    Unknown(anyhow::Error),
+    /// Odoo did not answer the call that changes the stock, and it could
+    /// not be told yet whether it did: `Client::settle` tells, later.
+    Unknown(anyhow::Error, Pending),
 }
 
 impl AdjustError {
-    pub fn uncertain(&self) -> bool {
-        matches!(self, AdjustError::Unknown(_))
-    }
-
     pub fn message(&self) -> String {
         match self {
-            AdjustError::NotApplied(e) | AdjustError::Unknown(e) => format!("{e:#}"),
+            AdjustError::NotApplied(e) | AdjustError::Unknown(e, _) => format!("{e:#}"),
         }
     }
+}
+
+/// Whether an adjustment Odoo did not answer was made.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Settled {
+    /// It was: what it added.
+    Applied(f64),
+    NotApplied,
+    /// Cannot tell yet.
+    Unknown,
+}
+
+/// A reference no other adjustment has.
+fn reference() -> String {
+    let mut n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    n ^= u128::from(std::process::id()) << 64;
+    let mut code = String::new();
+    for _ in 0..6 {
+        code.push(char::from_digit((n % 36) as u32, 36).unwrap_or('0').to_ascii_uppercase());
+        n /= 36;
+    }
+    format!("Krakiteque {code}")
 }
 
 pub struct Client {
@@ -374,18 +394,23 @@ impl Client {
     }
 
     /// Adds `delta` (negative: takes off) to the product's stock, as an
-    /// inventory adjustment named "Krakiteque" in the shop's stock location.
-    /// Answers the stock on hand before and after.
+    /// inventory adjustment in the shop's stock location. Answers the stock
+    /// on hand before, and what Odoo's stock move added.
     ///
     /// The stock move is `delta` itself, made by Odoo, not a quantity worked
     /// out here: a sale or another computer changing the stock meanwhile is
     /// neither lost nor overwritten. Odoo applies a count's difference
     /// (`inventory_diff_quantity`) and refuses to when the quantity moved
     /// since it was read; then it is read again and tried again.
+    ///
+    /// Each adjustment has its own reference ("Krakiteque" and a few
+    /// letters), so that its stock move can be found again: what it added is
+    /// read on it, and when Odoo does not answer, whether it was made.
     pub fn adjust(&mut self, product_id: i64, delta: f64) -> Result<(f64, f64), AdjustError> {
         let location = self.location().map_err(AdjustError::NotApplied)?;
         let before = self.on_hand(product_id).map_err(AdjustError::NotApplied)?;
-        let inventory = json!({ "inventory_mode": true, "inventory_name": "Krakiteque" });
+        let reference = reference();
+        let inventory = json!({ "inventory_mode": true, "inventory_name": reference });
         for _ in 0..3 {
             let here = self.quantity_at(product_id, location).map_err(AdjustError::NotApplied)?;
             // The quant counted as `here + delta`, its difference `delta`:
@@ -419,18 +444,91 @@ impl Client {
                 // Nothing back: applied. A window back: the quantity moved
                 // since it was read, nothing applied.
                 Ok(Value::Null) | Ok(Value::Bool(_)) => {
-                    let after = self.on_hand(product_id).unwrap_or(before + delta);
-                    return Ok((before, after));
+                    let added = self.moved(&reference, location).ok().flatten().unwrap_or(delta);
+                    return Ok((before, added));
                 }
                 Ok(_) => self.clear_count(quant),
                 Err(CallError { answered: true, error }) => {
                     self.clear_count(quant);
                     return Err(AdjustError::NotApplied(error));
                 }
-                Err(CallError { answered: false, error }) => return Err(AdjustError::Unknown(error)),
+                Err(CallError { answered: false, error }) => {
+                    let pending = Pending { quant, reference, since: Entry::now() };
+                    // Odoo may still be at it: a few looks before giving up.
+                    for wait in [1, 2, 4] {
+                        std::thread::sleep(std::time::Duration::from_secs(wait));
+                        match self.settle(&pending) {
+                            Settled::Applied(added) => return Ok((before, added)),
+                            Settled::NotApplied => return Err(AdjustError::NotApplied(error)),
+                            Settled::Unknown => {}
+                        }
+                    }
+                    return Err(AdjustError::Unknown(error, pending));
+                }
             }
         }
         Err(AdjustError::NotApplied(anyhow!("{}", tr("the stock kept changing in Odoo, try again"))))
+    }
+
+    /// Whether an adjustment Odoo did not answer was made, from its stock
+    /// move. Without one, its count still waiting means that Odoo may still
+    /// be at it; after a few minutes, it surely is not, and the count is
+    /// taken back.
+    pub fn settle(&mut self, pending: &Pending) -> Settled {
+        let Ok(location) = self.location() else { return Settled::Unknown };
+        match self.moved(&pending.reference, location) {
+            Ok(Some(added)) => return Settled::Applied(added),
+            Ok(None) => {}
+            Err(_) => return Settled::Unknown,
+        }
+        let quant = self.call(
+            "stock.quant",
+            "search_read",
+            json!({ "domain": [["id", "=", pending.quant]], "fields": ["inventory_quantity_set"] }),
+        );
+        let Ok(quant) = quant else { return Settled::Unknown };
+        let waiting = quant.get(0).is_some_and(|q| q["inventory_quantity_set"].as_bool() == Some(true));
+        if !waiting {
+            return Settled::NotApplied;
+        }
+        if Entry::now() - pending.since < 180 {
+            return Settled::Unknown;
+        }
+        self.clear_count(pending.quant);
+        match self.moved(&pending.reference, location) {
+            Ok(Some(added)) => Settled::Applied(added),
+            Ok(None) => Settled::NotApplied,
+            Err(_) => Settled::Unknown,
+        }
+    }
+
+    /// What the stock moves of an adjustment added to `location`; none when
+    /// it has none.
+    fn moved(&self, reference: &str, location: i64) -> anyhow::Result<Option<f64>> {
+        let moves = self.call(
+            "stock.move",
+            "search_read",
+            json!({
+                "domain": [["inventory_name", "=", reference], ["state", "=", "done"]],
+                "fields": ["quantity", "location_dest_id"],
+            }),
+        )?;
+        let moves = moves.as_array().cloned().unwrap_or_default();
+        if moves.is_empty() {
+            return Ok(None);
+        }
+        let added = moves
+            .iter()
+            .map(|m| {
+                let quantity = m["quantity"].as_f64().unwrap_or(0.0);
+                if m["location_dest_id"].get(0).and_then(Value::as_i64) == Some(location) {
+                    quantity
+                } else {
+                    -quantity
+                }
+            })
+            .sum();
+        Ok(Some(added))
     }
 
     /// The product's quantity in `location`, without lot, package or owner.

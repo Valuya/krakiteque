@@ -169,10 +169,11 @@ const FRENCH: &[(&str, &str)] = &[
         "Cette ligne appartient à une autre base Odoo : rien n'a été modifié.",
     ),
     (
-        "Odoo did not answer: the stock may have changed. Check it in Odoo before trying again.",
-        "Odoo n'a pas répondu : le stock a peut-être changé. Vérifiez dans Odoo avant de recommencer.",
+        "Odoo did not answer: checking whether the stock changed…",
+        "Odoo n'a pas répondu : vérification du stock en cours…",
     ),
-    ("maybe changed, check in Odoo", "peut-être modifié, vérifiez dans Odoo"),
+    ("Odoo did not answer, checking…", "Odoo n'a pas répondu, vérification en cours…"),
+    ("checking with Odoo…", "vérification dans Odoo…"),
     ("no warehouse in Odoo", "aucun entrepôt dans Odoo"),
     ("product not found", "produit introuvable"),
     // Product search, barcodes

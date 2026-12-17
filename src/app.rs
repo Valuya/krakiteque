@@ -20,7 +20,7 @@ use crate::fun;
 use crate::i18n::{labels, tr};
 use crate::journal::{self, Fix};
 use crate::label::{self, Artwork, Bitmap, FunLabel, LabelData};
-use crate::odoo::{self, Client, Product};
+use crate::odoo::{self, AdjustError, Client, Product};
 use crate::printer::{self, Paper};
 use crate::station::{self, Item, Lookup};
 
@@ -86,6 +86,12 @@ enum Job {
         product_id: i64,
         kind: odoo::NewBarcode,
     },
+    /// Tells whether the adjustment of journal line `line`, which Odoo did
+    /// not answer, was made.
+    Settle {
+        line: usize,
+        pending: journal::Pending,
+    },
     Print(LabelData),
     TestPrint,
     Check,
@@ -101,6 +107,11 @@ enum Event {
         entry: journal::Entry,
     },
     AdjustFailed(String),
+    Settled {
+        line: usize,
+        pending: journal::Pending,
+        outcome: odoo::Settled,
+    },
     Found(LabelData),
     /// No product has the code: none either by name.
     Unknown(String),
@@ -247,6 +258,9 @@ struct App {
     /// The new-barcode dialog, while it is open.
     new_barcode: Option<new_barcode::NewBarcodeDialog>,
     thumbnails: thumbnails::Thumbnails,
+    /// A `Job::Settle` is on its way, asked at `settle_asked` (seconds).
+    settling: bool,
+    settle_asked: f64,
     jobs: Sender<(Job, Config)>,
     events: Receiver<Event>,
     /// Debug aid: KRAKITEQUE_SNAPSHOT=file.png saves a picture of the
@@ -297,23 +311,28 @@ fn handle(job: Job, cfg: &Config, client: &mut Client) -> Vec<Event> {
             entry.corrects = sources.last().copied();
             entry.settled = false;
             entry.error = None;
-            entry.uncertain = false;
+            entry.pending = None;
+            entry.settles = sources.clone();
             match client.adjust(entry.product_id, delta) {
-                Ok((before, _)) => {
+                Ok((before, added)) => {
                     entry.before = Some(before);
-                    entry.added = delta;
+                    entry.added = added;
                     Event::Adjusted { sources, entry }
                 }
                 // Maybe made: written down without a button, so that the
-                // lines it corrects lose theirs too.
-                Err(e) if e.uncertain() => {
+                // lines it corrects lose theirs too, until it is known.
+                Err(AdjustError::Unknown(e, pending)) => {
                     entry.added = 0.0;
-                    entry.error = Some(e.message());
-                    entry.uncertain = true;
+                    entry.error = Some(format!("{e:#}"));
+                    entry.pending = Some(pending);
                     Event::Adjusted { sources, entry }
                 }
                 Err(e) => Event::AdjustFailed(e.message()),
             }
+        }
+        Job::Settle { line, pending } => {
+            let outcome = client.settle(&pending);
+            Event::Settled { line, pending, outcome }
         }
         Job::Print(data) => print_label(data, cfg),
         Job::TestPrint => match printer::print(&cfg.printer, &LabelData::sample(), &cfg.label, 1) {
@@ -358,19 +377,21 @@ fn scanned(client: &mut Client, data: &LabelData, item: &Item, code: &str, count
         corrects: None,
         settled: false,
         error: None,
-        uncertain: false,
+        pending: None,
+        settles: Vec::new(),
         odoo: Client::identity(client.config()),
     };
     if add && item.on_hand.is_some() {
         match client.adjust(item.product_id, count) {
-            Ok((before, _)) => {
+            Ok((before, added)) => {
                 entry.before = Some(before);
-                entry.added = count;
+                entry.added = added;
             }
-            Err(e) => {
-                entry.error = Some(e.message());
-                entry.uncertain = e.uncertain();
+            Err(AdjustError::Unknown(e, pending)) => {
+                entry.error = Some(format!("{e:#}"));
+                entry.pending = Some(pending);
             }
+            Err(e) => entry.error = Some(e.message()),
         }
     }
     entry
@@ -429,6 +450,8 @@ impl App {
             unknown: None,
             new_barcode: None,
             thumbnails: thumbnails::Thumbnails::new(&cc.egui_ctx),
+            settling: false,
+            settle_asked: f64::NEG_INFINITY,
             jobs,
             events,
             snapshot: std::env::var_os("KRAKITEQUE_SNAPSHOT").map(Into::into),
@@ -547,6 +570,61 @@ impl App {
         self.send(job, self.cfg.clone(), Some(tr("Updating the stock…").into()));
     }
 
+    /// Every few seconds, asks Odoo again about the oldest adjustment it did
+    /// not answer.
+    fn settle_pending(&mut self, ctx: &egui::Context) {
+        let odoo = Client::identity(&self.cfg.odoo);
+        let next = self
+            .journal
+            .iter()
+            .enumerate()
+            .find_map(|(i, e)| e.pending.as_ref().filter(|_| e.odoo == odoo).map(|p| (i, p.clone())));
+        let Some((line, pending)) = next else { return };
+        ctx.request_repaint_after(std::time::Duration::from_secs(2));
+        let now = ctx.input(|i| i.time);
+        if self.settling || now - self.settle_asked < 10.0 {
+            return;
+        }
+        self.settling = true;
+        self.settle_asked = now;
+        self.send(Job::Settle { line, pending }, self.cfg.clone(), None);
+    }
+
+    fn settled(&mut self, line: usize, pending: &journal::Pending, outcome: odoo::Settled) {
+        let Some(entry) = self.journal.get_mut(line).filter(|e| e.pending.as_ref() == Some(pending)) else {
+            return;
+        };
+        let settles = match outcome {
+            odoo::Settled::Unknown => return,
+            odoo::Settled::Applied(added) => {
+                entry.added = added;
+                entry.error = None;
+                entry.pending = None;
+                Vec::new()
+            }
+            odoo::Settled::NotApplied => {
+                entry.pending = None;
+                entry.error = Some(tr("Odoo did not apply the adjustment").into());
+                // A correction that was not made: the lines it corrected
+                // get their button back, it has none.
+                if entry.corrects.is_some() {
+                    entry.settled = true;
+                    std::mem::take(&mut entry.settles)
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        for i in settles {
+            if let Some(line) = self.journal.get_mut(i) {
+                line.settled = false;
+            }
+        }
+        if let Err(e) = journal::save(&self.journal) {
+            self.stock_problem = Some(format!("{} {e:#}", tr("Could not save the journal:")));
+        }
+    }
+
     fn record(&mut self, entry: journal::Entry) -> usize {
         self.journal.push(entry);
         if let Err(e) = journal::save(&self.journal) {
@@ -632,6 +710,10 @@ impl App {
                 if self.current.is_some_and(|i| sources.contains(&i)) {
                     self.current = Some(new);
                 }
+            }
+            Event::Settled { line, pending, outcome } => {
+                self.settling = false;
+                self.settled(line, &pending, outcome);
             }
             Event::AdjustFailed(error) => {
                 printer::alert();
@@ -1122,9 +1204,9 @@ impl App {
         };
         let (text, colour, fill) = if entry.before.is_none() {
             (tr("Stock not tracked in Odoo for this product.").to_string(), MUTED, PAGE)
-        } else if let Some(error) = entry.error.as_ref().filter(|_| entry.uncertain) {
-            let text = tr("Odoo did not answer: the stock may have changed. Check it in Odoo before trying again.");
-            (format!("⚠  {text} ({error})"), AMBER, AMBER_BG)
+        } else if entry.pending.is_some() {
+            let text = tr("Odoo did not answer: checking whether the stock changed…");
+            (format!("⏳  {text}"), AMBER, AMBER_BG)
         } else if let Some(error) = &entry.error {
             (format!("✖  {} {error}", tr("Stock not changed:")), RED, RED_BG)
         } else if entry.added > 0.0 {
@@ -1650,6 +1732,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.receive(&ctx);
+        self.settle_pending(&ctx);
         self.header(ui);
         egui::CentralPanel::default().frame(Frame::new().fill(PAGE).inner_margin(Margin::same(16))).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -1771,6 +1854,10 @@ fn scans(count: usize) -> String {
 
 /// A product's total over the period, in the colour of what happened.
 fn group_line(group: &journal::Group) -> RichText {
+    if group.uncertain {
+        let text = format!("{} {}  ⏳ {}", tr("Stock:"), group.stock_text(), tr("checking with Odoo…"));
+        return bold(&text, 15.0).color(AMBER);
+    }
     let colour = if group.added > 0.0 {
         OLIVE
     } else if group.added < 0.0 {
@@ -1785,8 +1872,8 @@ fn group_line(group: &journal::Group) -> RichText {
 /// A journal line's stock, in the colour of what happened.
 fn journal_line(entry: &journal::Entry) -> RichText {
     let mut text = format!("{} {}", tr("Stock:"), entry.stock_text());
-    let colour = if entry.uncertain {
-        text = format!("{text} — {}", tr("maybe changed, check in Odoo"));
+    let colour = if entry.pending.is_some() {
+        text = format!("{text} — {}", tr("Odoo did not answer, checking…"));
         AMBER
     } else if entry.error.is_some() {
         text = format!("{text} — {} {}", tr("not changed:"), entry.error.as_deref().unwrap_or_default());

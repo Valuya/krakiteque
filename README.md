@@ -165,9 +165,14 @@ in Odoo, as a sum, with the one button that does the opposite:
 The *Add to the stock at each scan* box, for new goods, makes every scan add
 as many items as labels per scan. It is unticked at each start, on purpose.
 
-Each change is an inventory adjustment named *Krakiteque* in the first
-warehouse's stock location (one stock move, visible in Odoo's moves
-history). The API key's user needs the Inventory user right. Products whose
+Each change is an inventory adjustment in the first warehouse's stock
+location: one stock move, visible in Odoo's moves history, whose reference is
+*Krakiteque* and six letters of its own. Odoo makes the move itself, and
+refuses it when the stock moved since it was read (then it is tried again), so
+two computers adding at once both count. When Odoo does not answer, Krakiteque
+looks for the move by its reference until it knows whether it was made: the
+line stays amber, without a button, meanwhile. The API key's user needs the
+Inventory user right. Products whose
 stock Odoo does not track show *stock not tracked* and have no button.
 
 *☰ Stock journal* lists, over a period picked with buttons (1 h, 8 h by
