@@ -1,4 +1,4 @@
-# Krakiteque — product labels from Odoo, in one scan
+# Krakiteque — Odoo store product labels, in one scan
 
 A desktop GUI that prints price labels for shops running on Odoo. Scan a
 product: its label comes out of the label printer at once, with its barcode,
