@@ -166,6 +166,25 @@ const FRENCH: &[(&str, &str)] = &[
     ("no warehouse in Odoo", "aucun entrepôt dans Odoo"),
     ("product not found", "produit introuvable"),
     // Product search, barcodes
+    (
+        "Start of the barcodes Krakiteque makes: digits for standard EAN-13 codes (040, 045 to 049), letters for the shop's own (SHOP)",
+        "Début des codes-barres que Krakiteque crée : des chiffres pour des EAN-13 standard (040, 045 à 049), des lettres pour ceux du magasin (SHOP)",
+    ),
+    (
+        "The barcode prefix takes letters and digits only.",
+        "Le préfixe des codes-barres ne prend que des lettres et des chiffres.",
+    ),
+    (
+        "A prefix of digits must start with 040 or 045 to 049, with 6 digits at most.",
+        "Un préfixe en chiffres doit commencer par 040 ou 045 à 049, 6 chiffres au plus.",
+    ),
+    ("No barcode number left for this prefix.", "Plus de numéro de code-barres libre pour ce préfixe."),
+    ("See Settings, Odoo section.", "Voir Réglages, section Odoo."),
+    ("a standard EAN-13, like", "un EAN-13 standard, comme"),
+    ("one of the shop's own, like", "un du magasin, comme"),
+    ("Krakiteque gives it a new one:", "Krakiteque lui en donne un nouveau :"),
+    ("e.g.", "par ex."),
+    ("No barcodes made.", "Aucun code-barres créé."),
     ("Search", "Rechercher"),
     ("Search for the product by name", "Chercher le produit par son nom"),
     ("Search by name", "Chercher par nom"),
@@ -174,10 +193,6 @@ const FRENCH: &[(&str, &str)] = &[
         "Trouver un produit par son nom, sa marque, sa référence, sa catégorie ou son prix",
     ),
     ("Barcode prefix", "Préfixe des codes-barres"),
-    (
-        "Start of the barcodes Krakiteque makes for the shop's products, e.g. SHOP",
-        "Début des codes-barres que Krakiteque crée pour les produits du magasin, par ex. SHOP",
-    ),
     ("which one is it?", "lequel est-ce ?"),
     ("No product has the code", "Aucun produit n'a le code"),
     ("Is it one of these?", "Est-ce l'un de ceux-ci ?"),
@@ -208,12 +223,7 @@ const FRENCH: &[(&str, &str)] = &[
         "The label on show has it: print it and stick it on the product.",
         "L'étiquette affichée le porte : imprimez-la et collez-la sur le produit.",
     ),
-    (
-        "Set the shop's barcode prefix first: Settings, Odoo section.",
-        "Indiquez d'abord le préfixe des codes-barres du magasin : Réglages, section Odoo.",
-    ),
     ("This product has no barcode.", "Ce produit n'a pas de code-barres."),
-    ("Krakiteque gives it one of the shop's own:", "Krakiteque lui en donne un du magasin :"),
     ("Barcode now:", "Code-barres actuel :"),
     ("Add a second barcode", "Ajouter un deuxième code-barres"),
     ("Both barcodes will find the product.", "Les deux codes-barres trouveront le produit."),
@@ -251,6 +261,14 @@ mod tests {
         for (i, (english, french)) in FRENCH.iter().enumerate() {
             assert!(!french.is_empty());
             assert!(FRENCH[..i].iter().all(|(other, _)| other != english), "duplicate: {english}");
+        }
+    }
+
+    #[test]
+    fn refused_prefixes_are_translated() {
+        use crate::own_barcode::Refused;
+        for refused in [Refused::Empty, Refused::Characters, Refused::Digits] {
+            assert!(FRENCH.iter().any(|(english, _)| *english == refused.text()), "{}", refused.text());
         }
     }
 

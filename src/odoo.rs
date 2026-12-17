@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::config::OdooConfig;
 use crate::i18n::tr;
 use crate::label::{LabelData, Price};
+use crate::own_barcode::Scheme;
 
 pub struct Client {
     cfg: OdooConfig,
@@ -132,6 +133,10 @@ impl Client {
                 return Ok(products);
             }
         }
+        // Some scanners read an EAN-13 starting with 0 as its 12-digit UPC-A.
+        if code.len() == 12 && code.bytes().all(|b| b.is_ascii_digit()) {
+            return self.find(&format!("0{code}"));
+        }
         Ok(Vec::new())
     }
 
@@ -228,13 +233,14 @@ impl Client {
             .collect())
     }
 
-    /// Gives the product a new barcode of the shop's own (with the prefix
-    /// "SHOP": "SHOP000842X55"), one no product has yet; answers it.
+    /// Gives the product a new barcode of the shop's (see `own_barcode`),
+    /// one no product has yet; answers it.
     pub fn new_barcode(&mut self, product_id: i64, kind: NewBarcode) -> anyhow::Result<String> {
-        let prefix = self.cfg.prefix().ok_or_else(|| anyhow!("{}", tr("No barcode prefix in the settings.")))?;
-        let mut number = self.highest(&prefix)? + 1;
+        let scheme = self.cfg.barcodes().map_err(|refused| anyhow!("{}", tr(refused.text())))?;
+        let mut number = self.highest(&scheme)? + 1;
         let code = loop {
-            let code = house_barcode(&prefix, number);
+            let code =
+                scheme.code(number).ok_or_else(|| anyhow!("{}", tr("No barcode number left for this prefix.")))?;
             if !self.barcode_taken(&code)? {
                 break code;
             }
@@ -260,20 +266,20 @@ impl Client {
     }
 
     /// The highest number of the shop's barcodes, archived products included.
-    fn highest(&self, prefix: &str) -> anyhow::Result<u64> {
+    fn highest(&self, scheme: &Scheme) -> anyhow::Result<u64> {
         let mut highest = 0;
         for model in ["product.product", "product.uom"] {
             let rows = self.call(
                 model,
                 "search_read",
                 json!({
-                    "domain": [["barcode", "=ilike", format!("{prefix}%")]],
+                    "domain": [["barcode", "=ilike", format!("{}%", scheme.prefix())]],
                     "fields": ["barcode"],
                     "context": { "active_test": false },
                 }),
             )?;
             for row in rows.as_array().map(Vec::as_slice).unwrap_or_default() {
-                if let Some(number) = row["barcode"].as_str().and_then(|code| house_number(prefix, code)) {
+                if let Some(number) = row["barcode"].as_str().and_then(|code| scheme.number(code)) {
                     highest = highest.max(number);
                 }
             }
@@ -439,24 +445,6 @@ fn domain(criteria: &Criteria, brand: bool) -> Value {
     Value::Array(domain)
 }
 
-/// The shop's barcode number `n`: "SHOP000842X55", where the number and the
-/// two check digits add up to a multiple of 97.
-fn house_barcode(prefix: &str, n: u64) -> String {
-    format!("{prefix}{n:06}X{:02}", (97 - n % 97) % 97)
-}
-
-/// The number of one of the shop's barcodes, even typed by hand with fewer
-/// digits ("SHOP0544X38").
-fn house_number(prefix: &str, code: &str) -> Option<u64> {
-    let (number, check) = code
-        .get(..prefix.len())
-        .filter(|p| p.eq_ignore_ascii_case(prefix))
-        .and(code.get(prefix.len()..))?
-        .split_once('X')?;
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    (digits(number) && digits(check) && check.len() == 2).then(|| number.parse().ok()).flatten()
-}
-
 fn describe_error(status: u16, body: &str) -> String {
     let message = serde_json::from_str::<Value>(body)
         .ok()
@@ -515,22 +503,6 @@ mod tests {
         assert_eq!(p.barcode, None);
         assert_eq!(p.default_code.as_deref(), Some("NAPO-1"));
         assert_eq!(p.currency_id, Some(125));
-    }
-
-    #[test]
-    fn shop_barcodes() {
-        // As found in a shop's Odoo.
-        assert_eq!(house_barcode("NAPO", 2), "NAPO000002X95");
-        assert_eq!(house_barcode("NAPO", 284), "NAPO000284X07");
-        assert_eq!(house_barcode("NAPO", 228), "NAPO000228X63");
-        assert_eq!(house_barcode("KRAK", 97), "KRAK000097X00");
-        assert_eq!(house_number("NAPO", "NAPO000540X42"), Some(540));
-        assert_eq!(house_number("NAPO", "NAPO0544X38"), Some(544));
-        assert_eq!(house_number("NAPO", "NAPOPL1010"), None);
-        assert_eq!(house_number("NAPO", "NAPO§1011"), None);
-        assert_eq!(house_number("NAPO", "NAPO12X3"), None);
-        assert_eq!(house_number("NAPO", "KRAK000002X95"), None);
-        assert_eq!(house_number("NA", "NAPO000002X95"), None);
     }
 
     #[test]

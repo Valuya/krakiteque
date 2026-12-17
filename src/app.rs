@@ -1380,7 +1380,12 @@ impl App {
                     ui.end_row();
                     ui.label(tr("Barcode prefix"));
                     ui.add_sized(FIELD, TextEdit::singleline(&mut settings.odoo.barcode_prefix).char_limit(10))
-                        .on_hover_text(tr("Start of the barcodes Krakiteque makes for the shop's products, e.g. SHOP"));
+                        .on_hover_text(tr(
+                            "Start of the barcodes Krakiteque makes: digits for standard EAN-13 codes (040, 045 to 049), letters for the shop's own (SHOP)",
+                        ));
+                    ui.end_row();
+                    ui.label("");
+                    new_barcode::prefix_hint(ui, &settings.odoo.barcode_prefix);
                     ui.end_row();
                 });
                 ui.add_space(4.0);

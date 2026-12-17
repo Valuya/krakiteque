@@ -13,6 +13,7 @@ use crate::config::Config;
 use crate::i18n::tr;
 use crate::label::LabelData;
 use crate::odoo::{Client, NewBarcode};
+use crate::own_barcode::{Refused, Scheme};
 use crate::station;
 
 pub struct NewBarcodeDialog {
@@ -114,7 +115,7 @@ impl App {
     pub(super) fn new_barcode_dialog(&mut self, ctx: &egui::Context) {
         self.debug_new_barcode();
         let Some(dialog) = &mut self.new_barcode else { return };
-        let prefix = self.cfg.odoo.prefix();
+        let scheme = self.cfg.odoo.barcodes();
         let (mut make, mut close, mut settings) = (None, false, false);
         let width = (ctx.content_rect().width() - 2.0 * 24.0 - 40.0).clamp(320.0, 560.0);
         // A new id once done: the dialog takes the size of what it then says.
@@ -127,7 +128,7 @@ impl App {
                 ui.add(Label::new(bold(&dialog.data.name, 17.0).color(INK)).wrap());
                 ui.add_space(6.0);
                 let working = matches!(dialog.state, State::Working);
-                match (&dialog.state, &prefix, &dialog.data.barcode) {
+                match (&dialog.state, &scheme, &dialog.data.barcode) {
                     (State::Done(code), _, _) => {
                         note(ui, OLIVE, OLIVE_BG, &format!("✔  {} {code}", tr("New barcode, saved in Odoo:")));
                         ui.label(
@@ -135,21 +136,20 @@ impl App {
                                 .color(INK),
                         );
                     }
-                    (_, None, _) => {
-                        let text = tr("Set the shop's barcode prefix first: Settings, Odoo section.");
+                    (_, Err(refused), _) => {
+                        let text = format!("{} {}", tr(refused.text()), tr("See Settings, Odoo section."));
                         note(ui, AMBER, AMBER_BG, &format!("⚠  {text}"));
                         settings = primary(ui, tr("Open the settings")).clicked();
                     }
-                    (_, Some(prefix), None) => {
+                    (_, Ok(scheme), None) => {
                         ui.label(RichText::new(tr("This product has no barcode.")).color(INK));
-                        let example = format!("{} {prefix}000123X…", tr("Krakiteque gives it one of the shop's own:"));
-                        ui.label(RichText::new(example).color(MUTED));
+                        ui.label(RichText::new(example(scheme)).color(MUTED));
                         ui.add_space(6.0);
                         if big(ui, working, OLIVE, &format!("✚  {}", tr("Generate a barcode"))) {
                             make = Some(NewBarcode::Main);
                         }
                     }
-                    (_, Some(_), Some(current)) => {
+                    (_, Ok(_), Some(current)) => {
                         ui.label(RichText::new(format!("{} {current}", tr("Barcode now:"))).color(INK));
                         ui.add_space(6.0);
                         if big(ui, working, OLIVE, &format!("✚  {}", tr("Add a second barcode"))) {
@@ -215,6 +215,25 @@ impl App {
         let job = Job::NewBarcode { product_id, kind };
         let _ = self.jobs.send((job, self.cfg.clone()));
     }
+}
+
+/// What the barcodes will look like.
+fn example(scheme: &Scheme) -> String {
+    let kind = match scheme {
+        Scheme::Ean13(_) => tr("a standard EAN-13, like"),
+        Scheme::Letters(_) => tr("one of the shop's own, like"),
+    };
+    format!("{} {kind} {}", tr("Krakiteque gives it a new one:"), scheme.code(123).unwrap_or_default())
+}
+
+/// Under the prefix in the settings: what it makes, or what is wrong.
+pub(super) fn prefix_hint(ui: &mut egui::Ui, prefix: &str) {
+    let (text, colour) = match Scheme::of(prefix) {
+        Ok(scheme) => (format!("{} {}", tr("e.g."), scheme.code(123).unwrap_or_default()), MUTED),
+        Err(Refused::Empty) => (tr("No barcodes made.").to_string(), MUTED),
+        Err(refused) => (tr(refused.text()).to_string(), RED),
+    };
+    ui.add(Label::new(RichText::new(text).color(colour).size(13.0)).wrap());
 }
 
 fn note(ui: &mut egui::Ui, colour: Color32, fill: Color32, text: &str) {

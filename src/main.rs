@@ -14,6 +14,7 @@ mod i18n;
 mod journal;
 mod label;
 mod odoo;
+mod own_barcode;
 #[cfg(not(windows))]
 mod pdf;
 mod printer;

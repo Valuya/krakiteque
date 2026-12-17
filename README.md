@@ -104,7 +104,7 @@ url = "https://www.example.com"
 database = ""
 api_key = "…"
 lang = "fr_BE"
-barcode_prefix = ""      # e.g. "SHOP": the shop's own barcodes, SHOP000123X71
+barcode_prefix = "045"   # the barcodes Krakiteque makes: see Barcodes
 
 [label]
 width_mm = 57.0          # another size keeps the same design, scaled
@@ -210,13 +210,27 @@ label, to either:
   the product (Odoo's own scanning, the till, and Krakiteque);
 - **replace the barcode**: the old one no longer finds the product.
 
-The new barcode is the shop's own: the *Barcode prefix* of the settings
-(*Settings › Odoo*), a six-digit number following the highest one Odoo already
-has with that prefix (archived products and extra barcodes included), `X`, and
-two check digits that make the number plus them a multiple of 97:
-`SHOP000123X71`. No prefix, no barcodes: the button says to set one first. The
+The *Barcode prefix* of the settings (*Settings › Odoo*) picks the kind of
+barcode made:
+
+- **digits**, `045` by default: a standard EAN-13 of GS1's in-company range,
+  the prefix, a number, and the EAN check digit: `0450000001239`. Only 040 and
+  045 to 049 are taken (up to six digits, e.g. `0451`): Odoo's default
+  nomenclature reads 041 to 044 as cashiers, customers and coupons, 2… as
+  weighed or priced goods, and other numbers belong to real brands;
+- **letters**, e.g. `SHOP`: the shop's own, printed as Code 128: the prefix, a
+  six-digit number, `X`, and two check digits that make the number plus them
+  a multiple of 97: `SHOP000123X71`;
+- empty: no barcodes made.
+
+The number follows the highest one Odoo already has with that prefix (archived
+products and extra barcodes included; for letters, numbers typed by hand with
+fewer digits too), and the code is checked as unused before it is written. The
 label then shows with the new barcode, ready to print. Making barcodes needs
 an API key whose user may edit products.
+
+Some scanners read an EAN-13 starting with 0 as a 12-digit UPC-A: a 12-digit
+code that finds nothing is looked up again with a leading 0.
 
 ## Command line
 
@@ -262,7 +276,7 @@ cargo check --target x86_64-pc-windows-msvc   # the Windows code, from Linux
 `src/printer/` holds the two ways to print,
 `src/odoo.rs` talks to Odoo's JSON-2 API, `src/app.rs` is the window,
 `src/app/search.rs` its search window (`src/app/thumbnails.rs` the pictures)
-and `src/app/new_barcode.rs` its barcode window.
+and `src/app/new_barcode.rs` its barcode window (`src/own_barcode.rs` the barcodes it makes).
 
 To release: bump `version` in `Cargo.toml`, tag `vX.Y.Z` and push the tag. The
 *Build* workflow publishes the Windows and Linux binaries the installers fetch.
