@@ -1,6 +1,6 @@
 [package]
 name = "krakiteque"
-version = "0.9.1"
+version = "0.9.2"
 edition = "2024"
 description = "Scan a product barcode, print its label straight to the label printer (Odoo products)"
 repository = "https://github.com/Valuya/krakiteque"
