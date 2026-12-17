@@ -82,7 +82,7 @@ enum Job {
         add: bool,
     },
     Search(odoo::Criteria),
-    /// The categories, and whether products have a brand.
+    /// The categories and the brands.
     Categories,
     NewBarcode {
         product_id: i64,
@@ -126,7 +126,7 @@ enum Event {
         ambiguous: bool,
     },
     Searched(Result<odoo::Found, String>),
-    Categories(Result<(Vec<(i64, String)>, bool), String>),
+    Categories(Result<search::Lists, String>),
     BarcodeMade(Result<String, String>),
     Printed(LabelData, u32),
     PrintFailed(LabelData, String),
@@ -255,8 +255,8 @@ struct App {
     journal_jump: bool,
     /// The search dialog, while it is open.
     search: Option<search::Search>,
-    /// The product categories and whether products have a brand, once known.
-    categories: Option<(Vec<(i64, String)>, bool)>,
+    /// The product categories and the brands, once known.
+    categories: Option<search::Lists>,
     /// The code last scanned, when no product has it.
     unknown: Option<String>,
     /// The new-barcode dialog, while it is open.
@@ -306,9 +306,7 @@ fn handle(job: Job, cfg: &Config, client: &mut Client) -> Vec<Event> {
         Job::Search(criteria) => {
             Event::Searched(client.search(&criteria, search::RESULTS).map_err(|e| format!("{e:#}")))
         }
-        Job::Categories => {
-            Event::Categories(client.categories().map(|c| (c, client.has_brand())).map_err(|e| format!("{e:#}")))
-        }
+        Job::Categories => Event::Categories(search::lists(client)),
         Job::NewBarcode { product_id, kind } => return new_barcode::make(client, cfg, product_id, kind),
         Job::Adjust { sources, mut entry, delta } => {
             entry.time = journal::Entry::now();
@@ -471,6 +469,10 @@ impl App {
         // Debug aid: open the search dialog on these words.
         if let Ok(words) = std::env::var("KRAKITEQUE_SEARCH") {
             app.open_search(words, None);
+            // And this typed in the brand field.
+            if let Ok(brand) = std::env::var("KRAKITEQUE_BRAND") {
+                app.type_brand(brand);
+            }
         }
         // Debug aid: open the fun-label dialog, with this drawing picked
         // (a number, from 1) and this name.

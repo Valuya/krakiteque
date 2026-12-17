@@ -219,9 +219,18 @@ shared by several products opens the same list. When nothing is found, the red
 *Unknown product* card has a *Search for the product by name* button.
 
 *🔍 Search by name*, next to the scan field, opens the same window empty. Besides
-the words: brand (when Odoo has the brand module), reference, category (with
+the words: brand (when Odoo has a brand module), reference, category (with
 its subcategories), price range, and *Only products without a barcode*. Forty
 products at most are listed, with the count of all those found.
+
+The brand field suggests brands as you type, case and accents aside: those the
+text starts first, then those with a word it starts, then any holding it. Pick
+one with a click, or with ↓ ↑ and Enter: it searches at once; Escape closes the
+list. Only brands some product has are suggested. Odoo itself has no brand:
+Krakiteque uses the first many-to-one field it finds, `brand_id` (a shop's own
+module, such as `valuya_product_brand`, whose brands are contacts) or
+`product_brand_id` (the community's `product_brand`), and goes without a brand
+field when there is neither.
 
 The pictures are Odoo's small product pictures, fetched in the background
 (picking a product never waits for them) and kept on disk until the product
@@ -288,7 +297,8 @@ the fun-label window with the second drawing and that name, and
 seconds, then quits; `KRAKITEQUE_ADD_STOCK=1` ticks *Add to the stock*,
 `KRAKITEQUE_FIX=1` clicks the scan's stock button once, and
 `KRAKITEQUE_JOURNAL=1` opens the journal; `KRAKITEQUE_SEARCH=words` opens
-the search window on these words, `KRAKITEQUE_NEW_BARCODE=open` opens the
+the search window on these words (`KRAKITEQUE_BRAND=text` also types that in
+the brand field), `KRAKITEQUE_NEW_BARCODE=open` opens the
 barcode window on the label scanned with `KRAKITEQUE_SCAN` (`add` or `replace`
 also clicks that button: on a test Odoo). At build time, `KRAKITEQUE_FUN_DIR=folder` takes the
 drawings from another folder than `assets/fun/`.

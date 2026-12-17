@@ -11,12 +11,13 @@ P = [  # id, barcode, ref, price, brand, names en/fr/nl, stock
     (6, "5410000000066", "MUG-GRN", 14.5, "Terra", ("Green stoneware mug", "Tasse en grès vert", "Groene stenen mok"), 9),
 ]
 stock = {p[0]: float(p[6]) for p in P}
+BRANDS = {name: i + 1 for i, name in enumerate(sorted({p[4] for p in P}))}
 LI = {"en": 0, "fr": 1, "nl": 2}
 
 def row(p, lang):
     return {"id": p[0], "display_name": p[5][LI.get(lang, 0)], "barcode": p[1], "default_code": p[2], "lst_price": p[3],
             "currency_id": [1, "EUR"], "is_storable": True, "qty_available": stock[p[0]], "product_tmpl_id": [p[0], ""],
-            "write_date": "2026-12-01 10:00:00", "brand_id": [p[0], p[4]], "uom_id": [1, "Units"], "image_128": False}
+            "write_date": "2026-12-01 10:00:00", "brand_id": [BRANDS[p[4]], p[4]], "uom_id": [1, "Units"], "image_128": False}
 
 def match(p, lang, dom):
     ok = []
@@ -24,7 +25,8 @@ def match(p, lang, dom):
         if not isinstance(t, list):
             continue
         f, op, v = t
-        val = {"barcode": p[1], "default_code": p[2], "name": p[5][LI.get(lang, 0)], "brand_id.name": p[4]}.get(f)
+        val = {"barcode": p[1], "default_code": p[2], "name": p[5][LI.get(lang, 0)], "brand_id.name": p[4],
+               "brand_id": BRANDS[p[4]]}.get(f)
         if f == "id":
             ok.append(p[0] == v if op == "=" else p[0] in v)
         elif val is None:
@@ -55,6 +57,8 @@ class H(BaseHTTPRequestHandler):
         elif model == "product.category": r = [{"id": 1, "complete_name": "All"}]
         elif model == "res.currency": r = [{"id": 1, "symbol": "€", "position": "after", "decimal_places": 2}]
         elif model == "stock.warehouse": r = [{"lot_stock_id": [8, "WH/Stock"]}]
+        elif model == "product.template" and method == "formatted_read_group":
+            r = [{"brand_id": [i, name], "__count": sum(p[4] == name for p in P)} for name, i in BRANDS.items()]
         elif model == "product.template": r = [{"id": i, "write_date": "2026-12-01 10:00:00"} for i in a["ids"]]
         elif model == "stock.quant":
             if method == "search_read":

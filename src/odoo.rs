@@ -65,8 +65,8 @@ pub struct Client {
     currencies: HashMap<i64, Currency>,
     /// Where added stock goes: the first warehouse's stock location.
     location: Option<i64>,
-    /// Whether products have a brand (`brand_id`), once asked.
-    brand: Option<bool>,
+    /// The products' brand field, once asked: `None` without one.
+    brand: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +99,8 @@ pub struct Criteria {
     /// Words each found in the name, the reference, the barcode or the brand.
     pub words: String,
     pub brand: String,
+    /// The brand, when `brand` is the name of one the dialog knows.
+    pub brand_id: Option<i64>,
     pub reference: String,
     /// A product category, with its subcategories.
     pub category: Option<i64>,
@@ -113,6 +115,19 @@ pub struct Found {
     pub products: Vec<Product>,
     pub total: u64,
 }
+
+/// A brand products have, and how many product templates have it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Brand {
+    pub id: i64,
+    pub name: String,
+    pub products: u64,
+}
+
+/// Brand fields of known modules, many-to-one, the first one found used:
+/// a shop's own (`brand_id`, as in Valuya's `valuya_product_brand`), then
+/// the community's (`product_brand_id`, OCA's `product_brand`).
+const BRAND_FIELDS: [&str; 2] = ["brand_id", "product_brand_id"];
 
 /// What a new barcode is for.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -207,7 +222,8 @@ impl Client {
 
     /// Products matching `criteria`, by name: the first `limit` of them.
     pub fn search(&mut self, criteria: &Criteria, limit: usize) -> anyhow::Result<Found> {
-        let domain = domain(criteria, self.has_brand());
+        let brand = self.brand_field();
+        let domain = domain(criteria, brand.as_deref());
         let products = self.read_products(domain.clone(), limit)?;
         let total = if products.len() < limit {
             products.len() as u64
@@ -243,9 +259,8 @@ impl Client {
             "product_tmpl_id",
             "write_date",
         ];
-        if self.has_brand() {
-            fields.push("brand_id");
-        }
+        let brand = self.brand_field();
+        fields.extend(brand.as_deref());
         let found = self.call(
             "product.product",
             "search_read",
@@ -258,20 +273,42 @@ impl Client {
                 "context": { "display_default_code": false },
             }),
         )?;
+        let product = |row: &Value| product(row, brand.as_deref());
         Ok(found.as_array().map(|rows| rows.iter().map(product).collect()).unwrap_or_default())
     }
 
-    /// Products have a brand where the brand module is installed.
-    pub fn has_brand(&mut self) -> bool {
-        if let Some(known) = self.brand {
-            return known;
+    /// The products' brand field, where a brand module is installed.
+    pub fn brand_field(&mut self) -> Option<String> {
+        if let Some(known) = &self.brand {
+            return known.clone();
         }
-        let fields =
-            self.call("product.product", "fields_get", json!({ "allfields": ["brand_id"], "attributes": ["type"] }));
-        let Ok(fields) = fields else { return false };
-        let known = fields.get("brand_id").is_some();
-        self.brand = Some(known);
+        let fields = self.call(
+            "product.product",
+            "fields_get",
+            json!({ "allfields": BRAND_FIELDS, "attributes": ["type", "relation"] }),
+        );
+        // Unknown till Odoo answers.
+        let Ok(fields) = fields else { return None };
+        let known = brand_field(&fields);
+        self.brand = Some(known.clone());
         known
+    }
+
+    /// The brands products have, the most used first; `None` without a
+    /// brand field. Only those in use: a brand may be any contact
+    /// (`res.partner`), suppliers and customers alike.
+    pub fn brands(&mut self) -> anyhow::Result<Option<Vec<Brand>>> {
+        let Some(field) = self.brand_field() else { return Ok(None) };
+        let groups = self.call(
+            "product.template",
+            "formatted_read_group",
+            json!({
+                "domain": [[field, "!=", false]],
+                "groupby": [field],
+                "aggregates": ["__count"],
+            }),
+        )?;
+        Ok(Some(brands(&groups, &field)))
     }
 
     /// When the product templates `ids` last changed.
@@ -592,7 +629,7 @@ impl Client {
     }
 }
 
-fn product(row: &Value) -> Product {
+fn product(row: &Value, brand: Option<&str>) -> Product {
     // Odoo answers `false` for an empty text field.
     let text = |key: &str| row[key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     Product {
@@ -604,25 +641,52 @@ fn product(row: &Value) -> Product {
         price: row["lst_price"].as_f64().unwrap_or(0.0),
         currency_id: row["currency_id"].get(0).and_then(Value::as_i64),
         on_hand: if row["is_storable"].as_bool() == Some(true) { row["qty_available"].as_f64() } else { None },
-        brand: row["brand_id"].get(1).and_then(Value::as_str).map(str::to_string),
+        brand: brand.and_then(|field| row[field].get(1)).and_then(Value::as_str).map(str::to_string),
         stamp: row["write_date"].as_str().unwrap_or_default().to_string(),
     }
 }
 
-/// The Odoo domain of `criteria`; `brand`: products have a brand.
-fn domain(criteria: &Criteria, brand: bool) -> Value {
+/// The brand field `fields_get` answered: a many-to-one.
+fn brand_field(fields: &Value) -> Option<String> {
+    BRAND_FIELDS.iter().find(|field| fields[**field]["type"] == "many2one").map(|field| field.to_string())
+}
+
+/// The brands of `formatted_read_group` grouped by `field`, the most used
+/// first.
+fn brands(groups: &Value, field: &str) -> Vec<Brand> {
+    let groups = groups.as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut brands: Vec<Brand> = groups
+        .iter()
+        .filter_map(|group| {
+            Some(Brand {
+                id: group[field].get(0)?.as_i64()?,
+                name: group[field].get(1)?.as_str()?.trim().to_string(),
+                products: group["__count"].as_u64().unwrap_or_default(),
+            })
+        })
+        .filter(|brand| !brand.name.is_empty())
+        .collect();
+    brands.sort_by(|a, b| b.products.cmp(&a.products).then_with(|| a.name.cmp(&b.name)));
+    brands
+}
+
+/// The Odoo domain of `criteria`; `brand`: the products' brand field.
+fn domain(criteria: &Criteria, brand: Option<&str>) -> Value {
     let mut domain = Vec::new();
+    let brand_name = brand.map(|field| format!("{field}.name"));
     for word in criteria.words.split_whitespace() {
         let mut fields = vec!["name", "default_code", "barcode"];
-        if brand {
-            fields.push("brand_id.name");
-        }
+        fields.extend(brand_name.as_deref());
         // Any of the fields: "|" before all of them but one.
         domain.extend(std::iter::repeat_n(json!("|"), fields.len() - 1));
         domain.extend(fields.iter().map(|field| json!([field, "ilike", word])));
     }
-    if brand && !criteria.brand.trim().is_empty() {
-        domain.push(json!(["brand_id.name", "ilike", criteria.brand.trim()]));
+    if let (Some(field), Some(id)) = (brand, criteria.brand_id) {
+        domain.push(json!([field, "=", id]));
+    } else if let Some(field) = &brand_name
+        && !criteria.brand.trim().is_empty()
+    {
+        domain.push(json!([field, "ilike", criteria.brand.trim()]));
     }
     if !criteria.reference.trim().is_empty() {
         domain.push(json!(["default_code", "ilike", criteria.reference.trim()]));
@@ -693,13 +757,38 @@ mod tests {
     fn false_fields_are_empty() {
         let row = json!({
             "display_name": "Doudou lapin", "barcode": false, "default_code": "NAPO-1",
-            "lst_price": 24.9, "currency_id": [125, "EUR"],
+            "lst_price": 24.9, "currency_id": [125, "EUR"], "product_brand_id": [4, "Jollein"],
         });
-        let p = product(&row);
+        let p = product(&row, Some("product_brand_id"));
         assert_eq!(p.name, "Doudou lapin");
+        assert_eq!(p.brand.as_deref(), Some("Jollein"));
+        assert_eq!(product(&row, None).brand, None);
         assert_eq!(p.barcode, None);
         assert_eq!(p.default_code.as_deref(), Some("NAPO-1"));
         assert_eq!(p.currency_id, Some(125));
+    }
+
+    #[test]
+    fn brand_fields() {
+        // A shop's own, the community's, none; a brand in plain text is not one.
+        let fields = json!({ "brand_id": { "type": "many2one", "relation": "res.partner" } });
+        assert_eq!(brand_field(&fields).as_deref(), Some("brand_id"));
+        let fields = json!({ "product_brand_id": { "type": "many2one", "relation": "product.brand" } });
+        assert_eq!(brand_field(&fields).as_deref(), Some("product_brand_id"));
+        assert_eq!(brand_field(&json!({})), None);
+        assert_eq!(brand_field(&json!({ "brand_id": { "type": "char" } })), None);
+    }
+
+    #[test]
+    fn brands_in_use() {
+        let groups = json!([
+            { "brand_id": [3, "Jollein"], "__count": 4, "__extra_domain": [] },
+            { "brand_id": [9, " Bazou "], "__count": 12 },
+            { "brand_id": [5, "Avril"], "__count": 4 },
+            { "brand_id": false, "__count": 30 },
+        ]);
+        let names: Vec<_> = brands(&groups, "brand_id").into_iter().map(|b| (b.id, b.name, b.products)).collect();
+        assert_eq!(names, [(9, "Bazou".to_string(), 12), (5, "Avril".to_string(), 4), (3, "Jollein".to_string(), 4)]);
     }
 
     #[test]
@@ -731,11 +820,16 @@ mod tests {
             json!(["list_price", "<=", 20.0]),
             json!(["barcode", "=", false]),
         ]);
-        assert_eq!(domain(&criteria, true), Value::Array(expected));
+        assert_eq!(domain(&criteria, Some("brand_id")), Value::Array(expected));
+        // A brand by its name, or by the one picked.
+        let criteria = Criteria { brand: "jol".into(), ..Criteria::default() };
+        assert_eq!(domain(&criteria, Some("product_brand_id")), json!([["product_brand_id.name", "ilike", "jol"]]));
+        let criteria = Criteria { brand: "Jollein".into(), brand_id: Some(7), ..Criteria::default() };
+        assert_eq!(domain(&criteria, Some("product_brand_id")), json!([["product_brand_id", "=", 7]]));
         // Without the brand module, no brand.
         let criteria = Criteria { words: "lapin".into(), brand: "Jollein".into(), ..Criteria::default() };
         assert_eq!(
-            domain(&criteria, false),
+            domain(&criteria, None),
             json!([
                 "|",
                 "|",
