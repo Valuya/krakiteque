@@ -15,6 +15,8 @@ pub struct Client {
     cfg: OdooConfig,
     agent: ureq::Agent,
     currencies: HashMap<i64, Currency>,
+    /// Where added stock goes: the first warehouse's stock location.
+    location: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -26,11 +28,16 @@ struct Currency {
 
 #[derive(Debug, Clone)]
 pub struct Product {
+    pub id: i64,
+    /// The product template: the form people open in Odoo.
+    pub template_id: i64,
     pub name: String,
     pub barcode: Option<String>,
     pub default_code: Option<String>,
     pub price: f64,
     currency_id: Option<i64>,
+    /// The stock on hand, when Odoo tracks it for this product.
+    pub on_hand: Option<f64>,
 }
 
 impl Client {
@@ -46,7 +53,7 @@ impl Client {
                 .root_certs(ureq::tls::RootCerts::PlatformVerifier)
                 .build(),
         );
-        Client { cfg, agent: config.build().into(), currencies: HashMap::new() }
+        Client { cfg, agent: config.build().into(), currencies: HashMap::new(), location: None }
     }
 
     pub fn config(&self) -> &OdooConfig {
@@ -88,7 +95,7 @@ impl Client {
                 "search_read",
                 json!({
                     "domain": [[field, "=", code]],
-                    "fields": ["display_name", "barcode", "default_code", "lst_price", "currency_id"],
+                    "fields": ["display_name", "barcode", "default_code", "lst_price", "currency_id", "is_storable", "qty_available", "product_tmpl_id"],
                     "limit": 10,
                     // Like the label report: the name without "[reference]".
                     "context": { "display_default_code": false },
@@ -124,6 +131,61 @@ impl Client {
         }
     }
 
+    /// The product's stock on hand.
+    pub fn on_hand(&self, product_id: i64) -> anyhow::Result<f64> {
+        let rows = self.call("product.product", "read", json!({ "ids": [product_id], "fields": ["qty_available"] }))?;
+        rows.get(0).and_then(|row| row["qty_available"].as_f64()).ok_or_else(|| anyhow!("{}", tr("product not found")))
+    }
+
+    /// Adds `delta` (negative: takes off) to the product's stock, as an
+    /// inventory adjustment named "Krakiteque" in the shop's stock location.
+    /// Answers the stock on hand before and after.
+    pub fn adjust(&mut self, product_id: i64, delta: f64) -> anyhow::Result<(f64, f64)> {
+        let location = self.location()?;
+        let before = self.on_hand(product_id)?;
+        let quants = self.call(
+            "stock.quant",
+            "search_read",
+            json!({
+                "domain": [["product_id", "=", product_id], ["location_id", "=", location],
+                           ["lot_id", "=", false], ["package_id", "=", false], ["owner_id", "=", false]],
+                "fields": ["quantity"],
+            }),
+        )?;
+        let here: f64 =
+            quants.as_array().map(|rows| rows.iter().filter_map(|q| q["quantity"].as_f64()).sum()).unwrap_or(0.0);
+        // In "inventory mode", Odoo sets the counted quantity of the matching
+        // quant (or a new one) and applies it at once: one stock move.
+        self.call(
+            "stock.quant",
+            "create",
+            json!({
+                "vals_list": [{ "product_id": product_id, "location_id": location, "inventory_quantity_auto_apply": here + delta }],
+                "context": { "inventory_mode": true, "inventory_name": "Krakiteque" },
+            }),
+        )?;
+        let after = self.on_hand(product_id)?;
+        if (after - (before + delta)).abs() > 1e-6 {
+            bail!("{} ({before} → {after})", tr("Odoo did not apply the adjustment"));
+        }
+        Ok((before, after))
+    }
+
+    fn location(&mut self) -> anyhow::Result<i64> {
+        if let Some(id) = self.location {
+            return Ok(id);
+        }
+        let rows = self.call(
+            "stock.warehouse",
+            "search_read",
+            json!({ "domain": [], "fields": ["lot_stock_id"], "order": "id", "limit": 1 }),
+        )?;
+        let id = rows.get(0).and_then(|w| w["lot_stock_id"].get(0)).and_then(Value::as_i64);
+        let id = id.ok_or_else(|| anyhow!("{}", tr("no warehouse in Odoo")))?;
+        self.location = Some(id);
+        Ok(id)
+    }
+
     fn currency(&mut self, id: i64) -> Option<Currency> {
         if let Some(c) = self.currencies.get(&id) {
             return Some(c.clone());
@@ -146,11 +208,14 @@ fn product(row: &Value) -> Product {
     // Odoo answers `false` for an empty text field.
     let text = |key: &str| row[key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     Product {
+        id: row["id"].as_i64().unwrap_or_default(),
+        template_id: row["product_tmpl_id"].get(0).and_then(Value::as_i64).unwrap_or_default(),
         name: text("display_name").unwrap_or_default(),
         barcode: text("barcode"),
         default_code: text("default_code"),
         price: row["lst_price"].as_f64().unwrap_or(0.0),
         currency_id: row["currency_id"].get(0).and_then(Value::as_i64),
+        on_hand: if row["is_storable"].as_bool() == Some(true) { row["qty_available"].as_f64() } else { None },
     }
 }
 

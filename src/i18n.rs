@@ -110,6 +110,61 @@ const FRENCH: &[(&str, &str)] = &[
     ("cannot run lp (is CUPS installed?)", "impossible de lancer lp (CUPS est-il installé ?)"),
     ("cannot open printer", "impossible d'ouvrir l'imprimante"),
     ("printing failed on", "échec de l'impression sur"),
+    // Stock
+    ("Stock journal", "Journal du stock"),
+    ("Add to the stock at each scan", "Ajouter au stock à chaque scan"),
+    ("per scan", "par scan"),
+    (
+        "For new goods: each scan adds as many items to the stock in Odoo as labels per scan. Off at each start.",
+        "Pour la nouvelle marchandise : chaque scan ajoute au stock dans Odoo autant d'articles que d'étiquettes par scan. Décoché à chaque démarrage.",
+    ),
+    ("Stock not tracked in Odoo for this product.", "Stock non suivi dans Odoo pour ce produit."),
+    ("Stock not changed:", "Stock pas modifié :"),
+    ("Stock added:", "Stock ajouté :"),
+    ("Addition undone, stock:", "Ajout annulé, stock :"),
+    ("Stock:", "Stock :"),
+    ("stock not tracked", "stock non suivi"),
+    ("unchanged", "pas modifié"),
+    ("Undo: take off", "Annuler : retirer"),
+    ("Add", "Ajouter"),
+    ("to the stock", "au stock"),
+    ("Updating the stock…", "Mise à jour du stock…"),
+    ("Could not save the journal:", "Impossible d'enregistrer le journal :"),
+    (
+        "Every scan and what it did to the stock in Odoo, newest first.",
+        "Chaque scan et ce qu'il a fait au stock dans Odoo, les plus récents en haut.",
+    ),
+    ("Nothing in the journal for this period.", "Rien dans le journal pour cette période."),
+    ("Since:", "Depuis :"),
+    ("Detail", "Détail"),
+    ("Open in Odoo", "Ouvrir dans Odoo"),
+    ("See in the journal", "Voir dans le journal"),
+    (
+        "The product's form in Odoo (Point of Sale › Products), in the browser",
+        "La fiche du produit dans Odoo (Point de vente › Produits), dans le navigateur",
+    ),
+    ("Previous", "Précédent"),
+    ("Next", "Suivant"),
+    ("Page", "Page"),
+    ("products", "produits"),
+    ("Redo the addition:", "Rétablir l'ajout :"),
+    ("scans", "scans"),
+    ("scan", "scan"),
+    ("For this product, over", "Pour ce produit, sur"),
+    ("1 h", "1 h"),
+    ("8 h", "8 h"),
+    ("24 h", "24 h"),
+    ("7 days", "7 jours"),
+    ("30 days", "30 jours"),
+    ("All", "Tout"),
+    ("not changed:", "pas modifié :"),
+    ("undo", "annulation"),
+    ("added afterwards", "ajouté après coup"),
+    ("undone below", "annulé ensuite"),
+    ("added below", "ajouté ensuite"),
+    ("Odoo did not apply the adjustment", "Odoo n'a pas appliqué l'ajustement"),
+    ("no warehouse in Odoo", "aucun entrepôt dans Odoo"),
+    ("product not found", "produit introuvable"),
 ];
 
 pub fn french() -> bool {
@@ -145,7 +200,12 @@ mod tests {
 
     #[test]
     fn every_text_of_the_code_is_translated() {
-        let sources = [include_str!("app.rs"), include_str!("odoo.rs"), include_str!("printer/mod.rs")];
+        let sources = [
+            include_str!("app.rs"),
+            include_str!("odoo.rs"),
+            include_str!("journal.rs"),
+            include_str!("printer/mod.rs"),
+        ];
         for source in sources {
             for (_, rest) in source.match_indices("tr(\"").map(|(i, _)| source.split_at(i + 4)) {
                 let text = &rest[..rest.find("\")").unwrap()];

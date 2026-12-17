@@ -19,6 +19,8 @@ Scan a product, its label comes out of the label printer. Nothing to click.
   of the label, as an option. The last labels are
   listed, each with a button to print it again. An unknown code shows in red
   and beeps.
+- The stock in Odoo shows after each scan; for new goods, an option adds it
+  too (see [Stock](#stock)), with a journal where each change can be undone.
 - One program, Windows and Linux, in French or English after the system.
 
 ![The window after a scan](docs/window.png)
@@ -145,6 +147,32 @@ license = "own"
 To add one, drop the PNG there, add its entry, and release. Without
 `fun.toml` the button is not shown.
 
+## Stock
+
+After each scan, a band under the result says what the scan did to the stock
+in Odoo, as a sum, with the one button that does the opposite:
+
+- *Stock: 3, unchanged* — **+ Add 2 to the stock (3 → 5)**;
+- *✔ Stock added: 3 + 2 = 5* — **↩ Undo: take off 2 (5 → 3)**;
+- *↩ Addition undone, stock: 5 − 2 = 3* — **↻ Redo the addition: +2 (3 → 5)**.
+
+The *Add to the stock at each scan* box, for new goods, makes every scan add
+as many items as labels per scan. It is unticked at each start, on purpose.
+
+Each change is an inventory adjustment named *Krakiteque* in the first
+warehouse's stock location (one stock move, visible in Odoo's moves
+history). The API key's user needs the Inventory user right. Products whose
+stock Odoo does not track show *stock not tracked* and have no button.
+
+*☰ Stock journal* lists, over a period picked with buttons (1 h, 8 h by
+default, 24 h, 7 days, 30 days, all), each product scanned with what the
+period did to its stock: scanning A, B, then A again shows A with both
+scans added up. One button per product undoes what the period added, or adds
+what it scanned when it added nothing; *Detail* unfolds each scan. Ten
+products a page. The journal is kept next to the settings
+(`stock-journal.jsonl`, one JSON line per scan or change), so it outlives the
+window, on each computer.
+
 ## Command line
 
 ```
@@ -169,7 +197,9 @@ printer; `KRAKITEQUE_LANG=fr` or `en` forces the language;
 `KRAKITEQUE_SCAN=CODE` scans a code at start-up, `KRAKITEQUE_FUN=2:Zoé` opens
 the fun-label window with the second drawing and that name, and
 `KRAKITEQUE_SNAPSHOT=file.png` saves a picture of the window after a few
-seconds, then quits. At build time, `KRAKITEQUE_FUN_DIR=folder` takes the
+seconds, then quits; `KRAKITEQUE_ADD_STOCK=1` ticks *Add to the stock*,
+`KRAKITEQUE_FIX=1` clicks the scan's stock button once, and
+`KRAKITEQUE_JOURNAL=1` opens the journal. At build time, `KRAKITEQUE_FUN_DIR=folder` takes the
 drawings from another folder than `assets/fun/`.
 
 ## Develop

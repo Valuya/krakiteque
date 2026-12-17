@@ -11,6 +11,7 @@ mod barcode;
 mod config;
 mod fun;
 mod i18n;
+mod journal;
 mod label;
 mod odoo;
 #[cfg(not(windows))]
@@ -89,7 +90,7 @@ fn run(args: &[&str]) -> anyhow::Result<()> {
             let cfg = Config::load()?;
             let mut client = odoo::Client::new(cfg.odoo.clone());
             match station::lookup(&mut client, &cfg, code)? {
-                Lookup::Found(data) => draw(&data, &cfg, file),
+                Lookup::Found(data, _) => draw(&data, &cfg, file),
                 other => refused(other, code),
             }
         }
@@ -97,7 +98,7 @@ fn run(args: &[&str]) -> anyhow::Result<()> {
             let cfg = Config::load()?;
             let mut client = odoo::Client::new(cfg.odoo.clone());
             match station::scan(&mut client, &cfg, code)? {
-                Lookup::Found(data) => {
+                Lookup::Found(data, _) => {
                     println!("{} × {}", cfg.copies, data.name);
                     Ok(())
                 }
