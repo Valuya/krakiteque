@@ -37,6 +37,14 @@ pub struct Entry {
     /// Why the stock could not be changed, when it was asked.
     #[serde(default)]
     pub error: Option<String>,
+    /// Odoo did not answer the change: it may have been made. No button,
+    /// so that it is never made twice: check in Odoo.
+    #[serde(default)]
+    pub uncertain: bool,
+    /// The Odoo database the line belongs to (`Client::identity`): the same
+    /// product id is another product elsewhere.
+    #[serde(default)]
+    pub odoo: String,
 }
 
 /// What the one button of a line does.
@@ -73,7 +81,7 @@ impl Entry {
     /// The button this line offers, if any: the latest line of a chain only,
     /// and only for products whose stock is tracked.
     pub fn fix(&self) -> Option<Fix> {
-        if self.settled || self.before.is_none() {
+        if self.settled || self.uncertain || self.before.is_none() {
             return None;
         }
         Some(if self.added > 0.0 { Fix::Undo(self.added) } else { Fix::Add(self.count) })
@@ -137,6 +145,8 @@ pub struct Group {
     pub time: i64,
     /// Something it added was undone.
     pub undone: bool,
+    /// One of its changes may or may not have been made: no button.
+    pub uncertain: bool,
 }
 
 impl Group {
@@ -148,6 +158,9 @@ impl Group {
     /// nothing.
     pub fn fix(&self) -> Option<Fix> {
         self.before?;
+        if self.uncertain {
+            return None;
+        }
         if self.added > 0.0 {
             Some(Fix::Undo(self.added))
         } else if self.added == 0.0 && self.scanned > 0.0 {
@@ -166,10 +179,11 @@ impl Group {
     }
 }
 
-/// The lines written since `since`, by product, the latest activity first.
-pub fn groups(entries: &[Entry], since: i64) -> Vec<Group> {
+/// The lines of the Odoo database `odoo` written since `since`, by
+/// product, the latest activity first.
+pub fn groups(entries: &[Entry], since: i64, odoo: &str) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
-    for (i, entry) in entries.iter().enumerate().filter(|(_, e)| e.time >= since) {
+    for (i, entry) in entries.iter().enumerate().filter(|(_, e)| e.time >= since && e.odoo == odoo) {
         let group = match groups.iter_mut().position(|g| g.product_id == entry.product_id) {
             Some(g) => &mut groups[g],
             None => {
@@ -183,6 +197,7 @@ pub fn groups(entries: &[Entry], since: i64) -> Vec<Group> {
                     before: entry.before,
                     time: entry.time,
                     undone: false,
+                    uncertain: false,
                 });
                 groups.last_mut().expect("just pushed")
             }
@@ -194,6 +209,7 @@ pub fn groups(entries: &[Entry], since: i64) -> Vec<Group> {
         }
         group.time = entry.time;
         group.undone |= entry.added < 0.0;
+        group.uncertain |= entry.uncertain;
     }
     groups.sort_by_key(|g| std::cmp::Reverse(g.time));
     groups
@@ -255,6 +271,8 @@ mod tests {
             corrects: None,
             settled: false,
             error: None,
+            uncertain: false,
+            odoo: "https://shop|db".into(),
         }
     }
 
@@ -296,7 +314,7 @@ mod tests {
         a2.count = 1.0;
         a2.time += 20;
         let old = Entry { time: 1, ..entry(Some(9.0), 5.0) };
-        let groups = groups(&[old, a1, b, a2], 1_000_000_000);
+        let groups = groups(&[old, a1, b, a2], 1_000_000_000, "https://shop|db");
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].product_id, 1, "A, scanned last, comes first");
         assert_eq!(groups[0].lines, vec![1, 3]);
@@ -309,10 +327,24 @@ mod tests {
     fn undone_groups_offer_to_add_again() {
         let scan = entry(Some(3.0), 2.0);
         let undo = Entry { added: -2.0, before: Some(5.0), corrects: Some(0), ..entry(Some(5.0), 0.0) };
-        let groups = groups(&[scan, undo], 0);
+        let groups = groups(&[scan.clone(), undo], 0, "https://shop|db");
         assert_eq!(groups[0].added, 0.0);
         assert_eq!(groups[0].fix(), Some(Fix::Add(2.0)));
         assert!(groups[0].fix_text().unwrap().starts_with("↻"), "redo, not a new addition");
+    }
+
+    #[test]
+    fn maybe_applied_changes_have_no_button() {
+        let unsure = Entry { uncertain: true, error: Some("timeout".into()), ..entry(Some(3.0), 0.0) };
+        assert_eq!(unsure.fix(), None, "never offer to make it twice");
+        let groups = groups(&[entry(Some(3.0), 2.0), unsure], 0, "https://shop|db");
+        assert_eq!(groups[0].fix(), None);
+    }
+
+    #[test]
+    fn another_database_is_another_journal() {
+        let elsewhere = Entry { odoo: "http://localhost:8069|krak".into(), ..entry(Some(3.0), 2.0) };
+        assert!(groups(&[elsewhere], 0, "https://shop|db").is_empty());
     }
 
     #[test]

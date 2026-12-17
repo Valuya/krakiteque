@@ -4,12 +4,39 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use anyhow::{Context, anyhow, bail};
+use anyhow::{Context, anyhow};
 use serde_json::{Value, json};
 
 use crate::config::OdooConfig;
 use crate::i18n::tr;
 use crate::label::{LabelData, Price};
+
+struct CallError {
+    /// Odoo answered with an error: its transaction was rolled back.
+    answered: bool,
+    error: anyhow::Error,
+}
+
+/// Why the stock could not be changed.
+#[derive(Debug)]
+pub enum AdjustError {
+    /// For sure: nothing was changed.
+    NotApplied(anyhow::Error),
+    /// Odoo did not answer the call that changes the stock: it may have.
+    Unknown(anyhow::Error),
+}
+
+impl AdjustError {
+    pub fn uncertain(&self) -> bool {
+        matches!(self, AdjustError::Unknown(_))
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            AdjustError::NotApplied(e) | AdjustError::Unknown(e) => format!("{e:#}"),
+        }
+    }
+}
 
 pub struct Client {
     cfg: OdooConfig,
@@ -60,7 +87,13 @@ impl Client {
         &self.cfg
     }
 
-    fn call(&self, model: &str, method: &str, mut args: Value) -> anyhow::Result<Value> {
+    fn call(&self, model: &str, method: &str, args: Value) -> anyhow::Result<Value> {
+        self.try_call(model, method, args).map_err(|e| e.error)
+    }
+
+    /// A call, telling apart the errors Odoo answered (its transaction was
+    /// rolled back: nothing happened) from those it may never have answered.
+    fn try_call(&self, model: &str, method: &str, mut args: Value) -> Result<Value, CallError> {
         let base = self.cfg.url.trim().trim_end_matches('/');
         if !self.cfg.lang.trim().is_empty() {
             args["context"]["lang"] = json!(self.cfg.lang.trim());
@@ -72,13 +105,25 @@ impl Client {
         if !self.cfg.database.trim().is_empty() {
             request = request.header("X-Odoo-Database", self.cfg.database.trim());
         }
-        let mut response = request.send_json(&args).with_context(|| format!("{} {base}", tr("cannot reach")))?;
+        let unanswered = |error: anyhow::Error| CallError { answered: false, error };
+        let mut response =
+            request.send_json(&args).with_context(|| format!("{} {base}", tr("cannot reach"))).map_err(unanswered)?;
         let status = response.status().as_u16();
         let text = response.body_mut().read_to_string().unwrap_or_default();
         if !(200..300).contains(&status) {
-            bail!("{}", describe_error(status, &text));
+            // Odoo's own errors come as JSON; a proxy's (timeout, 502) do not.
+            let answered = serde_json::from_str::<Value>(&text).is_ok_and(|v| v["name"].is_string());
+            return Err(CallError { answered, error: anyhow!("{}", describe_error(status, &text)) });
         }
-        serde_json::from_str(&text).with_context(|| format!("{} {base}", tr("unexpected answer from")))
+        serde_json::from_str(&text)
+            .with_context(|| format!("{} {base}", tr("unexpected answer from")))
+            .map_err(unanswered)
+    }
+
+    /// Who the journal's lines belong to: the same product id means another
+    /// product in another database.
+    pub fn identity(cfg: &OdooConfig) -> String {
+        format!("{}|{}", cfg.url.trim().trim_end_matches('/'), cfg.database.trim())
     }
 
     /// Checks the address and the key; answers the number of products visible.
@@ -140,9 +185,65 @@ impl Client {
     /// Adds `delta` (negative: takes off) to the product's stock, as an
     /// inventory adjustment named "Krakiteque" in the shop's stock location.
     /// Answers the stock on hand before and after.
-    pub fn adjust(&mut self, product_id: i64, delta: f64) -> anyhow::Result<(f64, f64)> {
-        let location = self.location()?;
-        let before = self.on_hand(product_id)?;
+    ///
+    /// The stock move is `delta` itself, made by Odoo, not a quantity worked
+    /// out here: a sale or another computer changing the stock meanwhile is
+    /// neither lost nor overwritten. Odoo applies a count's difference
+    /// (`inventory_diff_quantity`) and refuses to when the quantity moved
+    /// since it was read; then it is read again and tried again.
+    pub fn adjust(&mut self, product_id: i64, delta: f64) -> Result<(f64, f64), AdjustError> {
+        let location = self.location().map_err(AdjustError::NotApplied)?;
+        let before = self.on_hand(product_id).map_err(AdjustError::NotApplied)?;
+        let inventory = json!({ "inventory_mode": true, "inventory_name": "Krakiteque" });
+        for _ in 0..3 {
+            let here = self.quantity_at(product_id, location).map_err(AdjustError::NotApplied)?;
+            // The quant counted as `here + delta`, its difference `delta`:
+            // Odoo keeps both, written together.
+            let created = self.call(
+                "stock.quant",
+                "create",
+                json!({
+                    "vals_list": [{ "product_id": product_id, "location_id": location, "inventory_quantity": here + delta }],
+                    "context": inventory,
+                }),
+            );
+            let quant = created
+                .ok()
+                .and_then(|ids| ids.get(0).and_then(Value::as_i64))
+                .ok_or_else(|| AdjustError::NotApplied(anyhow!("{}", tr("Odoo did not apply the adjustment"))))?;
+            let set = self.call(
+                "stock.quant",
+                "write",
+                json!({ "ids": [quant], "vals": { "inventory_diff_quantity": delta }, "context": inventory }),
+            );
+            if let Err(e) = set {
+                self.clear_count(quant);
+                return Err(AdjustError::NotApplied(e));
+            }
+            match self.try_call(
+                "stock.quant",
+                "action_apply_inventory",
+                json!({ "ids": [quant], "context": inventory }),
+            ) {
+                // Nothing back: applied. A window back: the quantity moved
+                // since it was read, nothing applied.
+                Ok(Value::Null) | Ok(Value::Bool(_)) => {
+                    let after = self.on_hand(product_id).unwrap_or(before + delta);
+                    return Ok((before, after));
+                }
+                Ok(_) => self.clear_count(quant),
+                Err(CallError { answered: true, error }) => {
+                    self.clear_count(quant);
+                    return Err(AdjustError::NotApplied(error));
+                }
+                Err(CallError { answered: false, error }) => return Err(AdjustError::Unknown(error)),
+            }
+        }
+        Err(AdjustError::NotApplied(anyhow!("{}", tr("the stock kept changing in Odoo, try again"))))
+    }
+
+    /// The product's quantity in `location`, without lot, package or owner.
+    fn quantity_at(&self, product_id: i64, location: i64) -> anyhow::Result<f64> {
         let quants = self.call(
             "stock.quant",
             "search_read",
@@ -152,23 +253,17 @@ impl Client {
                 "fields": ["quantity"],
             }),
         )?;
-        let here: f64 =
-            quants.as_array().map(|rows| rows.iter().filter_map(|q| q["quantity"].as_f64()).sum()).unwrap_or(0.0);
-        // In "inventory mode", Odoo sets the counted quantity of the matching
-        // quant (or a new one) and applies it at once: one stock move.
-        self.call(
+        Ok(quants.as_array().map(|rows| rows.iter().filter_map(|q| q["quantity"].as_f64()).sum()).unwrap_or(0.0))
+    }
+
+    /// Takes back a count left unapplied, so that it does not linger in
+    /// Odoo's physical inventory. Best effort.
+    fn clear_count(&self, quant: i64) {
+        let _ = self.call(
             "stock.quant",
-            "create",
-            json!({
-                "vals_list": [{ "product_id": product_id, "location_id": location, "inventory_quantity_auto_apply": here + delta }],
-                "context": { "inventory_mode": true, "inventory_name": "Krakiteque" },
-            }),
-        )?;
-        let after = self.on_hand(product_id)?;
-        if (after - (before + delta)).abs() > 1e-6 {
-            bail!("{} ({before} → {after})", tr("Odoo did not apply the adjustment"));
-        }
-        Ok((before, after))
+            "action_clear_inventory_quantity",
+            json!({ "ids": [quant], "context": { "inventory_mode": true } }),
+        );
     }
 
     fn location(&mut self) -> anyhow::Result<i64> {
