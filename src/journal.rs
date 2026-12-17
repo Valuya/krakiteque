@@ -119,7 +119,10 @@ fn sum_text(before: Option<f64>, added: f64) -> String {
         return tr("stock not tracked").to_string();
     };
     let after = before + added;
-    if added > 0.0 {
+    if added > 0.0 && before < 0.0 && after >= 0.0 {
+        // Added from 0: the negative stock was put right first.
+        format!("0 + {} = {} ({} {})", qty(after), qty(after), tr("was"), qty(before))
+    } else if added > 0.0 {
         format!("{} + {} = {}", qty(before), qty(added), qty(after))
     } else if added < 0.0 {
         format!("{} − {} = {}", qty(before), qty(-added), qty(after))
@@ -131,12 +134,15 @@ fn sum_text(before: Option<f64>, added: f64) -> String {
 /// `redo`: the addition was undone; adding is doing it again, not a new one.
 fn fix_text(fix: Fix, after: f64, redo: bool) -> Option<String> {
     Some(match fix {
+        // Undoing an addition made from 0 puts the negative stock back.
+        Fix::Undo(n) if after - n < 0.0 => format!("↩  {} {}", tr("Undo: back to"), qty(after - n)),
         Fix::Undo(n) => format!("↩  {} {} ({} → {})", tr("Undo: take off"), qty(n), qty(after), qty(after - n)),
         Fix::Add(n) if redo => {
-            format!("↻  {} +{} ({} → {})", tr("Redo the addition:"), qty(n), qty(after), qty(after + n))
+            format!("↻  {} +{} ({} → {})", tr("Redo the addition:"), qty(n), qty(after), qty(after.max(0.0) + n))
         }
         Fix::Add(n) => {
-            format!("+  {} {} {} ({} → {})", tr("Add"), qty(n), tr("to the stock"), qty(after), qty(after + n))
+            let to = qty(after.max(0.0) + n);
+            format!("+  {} {} {} ({} → {to})", tr("Add"), qty(n), tr("to the stock"), qty(after))
         }
     })
 }
@@ -162,6 +168,8 @@ pub struct Group {
     pub undone: bool,
     /// One of its changes may or may not have been made: no button.
     pub uncertain: bool,
+    /// One of its lines changed the stock, or may have.
+    pub changed: bool,
 }
 
 impl Group {
@@ -213,6 +221,7 @@ pub fn groups(entries: &[Entry], since: i64, odoo: &str) -> Vec<Group> {
                     time: entry.time,
                     undone: false,
                     uncertain: false,
+                    changed: false,
                 });
                 groups.last_mut().expect("just pushed")
             }
@@ -225,6 +234,7 @@ pub fn groups(entries: &[Entry], since: i64, odoo: &str) -> Vec<Group> {
         group.time = entry.time;
         group.undone |= entry.added < 0.0;
         group.uncertain |= entry.pending.is_some();
+        group.changed |= entry.added != 0.0 || entry.pending.is_some();
     }
     groups.sort_by_key(|g| std::cmp::Reverse(g.time));
     groups
@@ -232,7 +242,8 @@ pub fn groups(entries: &[Entry], since: i64, odoo: &str) -> Vec<Group> {
 
 /// A quantity as people write it: "3", "2.5" with the decimal comma.
 pub fn qty(value: f64) -> String {
-    if value.fract() == 0.0 { format!("{value:.0}") } else { format!("{value}").replace('.', ",") }
+    let text = if value.fract() == 0.0 { format!("{value:.0}") } else { format!("{value}").replace('.', ",") };
+    text.replace('-', "−")
 }
 
 pub fn path() -> PathBuf {
@@ -347,6 +358,16 @@ mod tests {
         assert_eq!(groups[0].added, 0.0);
         assert_eq!(groups[0].fix(), Some(Fix::Add(2.0)));
         assert!(groups[0].fix_text().unwrap().starts_with("↻"), "redo, not a new addition");
+    }
+
+    #[test]
+    fn adding_to_a_negative_stock_starts_from_zero() {
+        // −3, then 2 added: Odoo's move was +5.
+        let line = entry(Some(-3.0), 5.0);
+        assert!(line.stock_text().starts_with("0 + 2 = 2"));
+        let unchanged = entry(Some(-3.0), 0.0);
+        assert!(unchanged.fix_text().unwrap().ends_with("(−3 → 2)"));
+        assert_eq!(line.fix_text().unwrap(), "↩  Undo: back to −3");
     }
 
     #[test]

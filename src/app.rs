@@ -247,6 +247,8 @@ struct App {
     journal_page: usize,
     /// The product the journal was opened for: shown, unfolded, marked.
     journal_focus: Option<i64>,
+    /// Also list the products whose scans changed nothing.
+    journal_scans: bool,
     /// Go to the focused product's page, once.
     journal_jump: bool,
     /// The search dialog, while it is open.
@@ -313,7 +315,8 @@ fn handle(job: Job, cfg: &Config, client: &mut Client) -> Vec<Event> {
             entry.error = None;
             entry.pending = None;
             entry.settles = sources.clone();
-            match client.adjust(entry.product_id, delta) {
+            // Adding is adding goods: from 0 when the stock is negative.
+            match client.adjust(entry.product_id, delta, delta > 0.0) {
                 Ok((before, added)) => {
                     entry.before = Some(before);
                     entry.added = added;
@@ -382,7 +385,7 @@ fn scanned(client: &mut Client, data: &LabelData, item: &Item, code: &str, count
         odoo: Client::identity(client.config()),
     };
     if add && item.on_hand.is_some() {
-        match client.adjust(item.product_id, count) {
+        match client.adjust(item.product_id, count, true) {
             Ok((before, added)) => {
                 entry.before = Some(before);
                 entry.added = added;
@@ -445,6 +448,7 @@ impl App {
             journal_page: 0,
             journal_focus: None,
             journal_jump: false,
+            journal_scans: false,
             search: None,
             categories: None,
             unknown: None,
@@ -1291,9 +1295,7 @@ impl App {
                         close = primary(ui, tr("Close")).clicked()
                     });
                 });
-                ui.label(
-                    RichText::new(tr("Every scan and what it did to the stock in Odoo, newest first.")).color(MUTED),
-                );
+                ui.label(RichText::new(tr("What the scans changed in the stock in Odoo, newest first.")).color(MUTED));
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(tr("Since:")).color(MUTED));
                     for (hours, text) in JOURNAL_SPANS {
@@ -1311,7 +1313,18 @@ impl App {
                         }
                     }
                 });
-                let groups = journal::groups(&self.journal, self.since(), &Client::identity(&self.cfg.odoo));
+                let mut groups = journal::groups(&self.journal, self.since(), &Client::identity(&self.cfg.odoo));
+                // By default, the stock's changes only; scans that changed
+                // nothing are one click away (the product it was opened for
+                // always shows).
+                let quiet = groups.iter().filter(|g| !g.changed).count();
+                if quiet > 0 {
+                    let text = format!("{} ({quiet})", tr("Also show the scans that changed nothing"));
+                    ui.checkbox(&mut self.journal_scans, RichText::new(text).color(INK));
+                }
+                if !self.journal_scans {
+                    groups.retain(|g| g.changed || Some(g.product_id) == self.journal_focus);
+                }
                 if let Some(problem) = &self.stock_problem {
                     ui.label(RichText::new(format!("✖  {problem}")).color(RED));
                 }
