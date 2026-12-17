@@ -292,18 +292,29 @@ fn handle(job: Job, cfg: &Config, client: &mut Client) -> Vec<Event> {
             Event::Categories(client.categories().map(|c| (c, client.has_brand())).map_err(|e| format!("{e:#}")))
         }
         Job::NewBarcode { product_id, kind } => return new_barcode::make(client, cfg, product_id, kind),
-        Job::Adjust { sources, mut entry, delta } => match client.adjust(entry.product_id, delta) {
-            Ok((before, _)) => {
-                entry.time = journal::Entry::now();
-                entry.before = Some(before);
-                entry.added = delta;
-                entry.corrects = sources.last().copied();
-                entry.settled = false;
-                entry.error = None;
-                Event::Adjusted { sources, entry }
+        Job::Adjust { sources, mut entry, delta } => {
+            entry.time = journal::Entry::now();
+            entry.corrects = sources.last().copied();
+            entry.settled = false;
+            entry.error = None;
+            entry.uncertain = false;
+            match client.adjust(entry.product_id, delta) {
+                Ok((before, _)) => {
+                    entry.before = Some(before);
+                    entry.added = delta;
+                    Event::Adjusted { sources, entry }
+                }
+                // Maybe made: written down without a button, so that the
+                // lines it corrects lose theirs too.
+                Err(e) if e.uncertain() => {
+                    entry.added = 0.0;
+                    entry.error = Some(e.message());
+                    entry.uncertain = true;
+                    Event::Adjusted { sources, entry }
+                }
+                Err(e) => Event::AdjustFailed(e.message()),
             }
-            Err(e) => Event::AdjustFailed(format!("{e:#}")),
-        },
+        }
         Job::Print(data) => print_label(data, cfg),
         Job::TestPrint => match printer::print(&cfg.printer, &LabelData::sample(), &cfg.label, 1) {
             Ok(()) => Event::TestPrinted(cfg.printer.clone(), printer::last_report()),
@@ -347,6 +358,8 @@ fn scanned(client: &mut Client, data: &LabelData, item: &Item, code: &str, count
         corrects: None,
         settled: false,
         error: None,
+        uncertain: false,
+        odoo: Client::identity(client.config()),
     };
     if add && item.on_hand.is_some() {
         match client.adjust(item.product_id, count) {
@@ -354,7 +367,10 @@ fn scanned(client: &mut Client, data: &LabelData, item: &Item, code: &str, count
                 entry.before = Some(before);
                 entry.added = count;
             }
-            Err(e) => entry.error = Some(format!("{e:#}")),
+            Err(e) => {
+                entry.error = Some(e.message());
+                entry.uncertain = e.uncertain();
+            }
         }
     }
     entry
@@ -512,6 +528,11 @@ impl App {
         let Some(mut entry) = lines.last().and_then(|&i| self.journal.get(i)).cloned() else {
             return;
         };
+        // A line of another database names another product there.
+        if entry.odoo != Client::identity(&self.cfg.odoo) {
+            self.stock_problem = Some(tr("This line belongs to another Odoo database: nothing was changed.").into());
+            return;
+        }
         if self.adjusting.is_some() {
             return;
         }
@@ -1101,6 +1122,9 @@ impl App {
         };
         let (text, colour, fill) = if entry.before.is_none() {
             (tr("Stock not tracked in Odoo for this product.").to_string(), MUTED, PAGE)
+        } else if let Some(error) = entry.error.as_ref().filter(|_| entry.uncertain) {
+            let text = tr("Odoo did not answer: the stock may have changed. Check it in Odoo before trying again.");
+            (format!("⚠  {text} ({error})"), AMBER, AMBER_BG)
         } else if let Some(error) = &entry.error {
             (format!("✖  {} {error}", tr("Stock not changed:")), RED, RED_BG)
         } else if entry.added > 0.0 {
@@ -1128,7 +1152,7 @@ impl App {
                     });
                 });
                 // Scanned more than once over the journal's period: the total.
-                let groups = journal::groups(&self.journal, self.since());
+                let groups = journal::groups(&self.journal, self.since(), &Client::identity(&self.cfg.odoo));
                 if let Some(group) =
                     groups.iter().find(|g| g.product_id == entry.product_id && g.scans(&self.journal) > 1)
                 {
@@ -1205,7 +1229,7 @@ impl App {
                         }
                     }
                 });
-                let groups = journal::groups(&self.journal, self.since());
+                let groups = journal::groups(&self.journal, self.since(), &Client::identity(&self.cfg.odoo));
                 if let Some(problem) = &self.stock_problem {
                     ui.label(RichText::new(format!("✖  {problem}")).color(RED));
                 }
@@ -1761,7 +1785,10 @@ fn group_line(group: &journal::Group) -> RichText {
 /// A journal line's stock, in the colour of what happened.
 fn journal_line(entry: &journal::Entry) -> RichText {
     let mut text = format!("{} {}", tr("Stock:"), entry.stock_text());
-    let colour = if entry.error.is_some() {
+    let colour = if entry.uncertain {
+        text = format!("{text} — {}", tr("maybe changed, check in Odoo"));
+        AMBER
+    } else if entry.error.is_some() {
         text = format!("{text} — {} {}", tr("not changed:"), entry.error.as_deref().unwrap_or_default());
         RED
     } else if entry.added > 0.0 {

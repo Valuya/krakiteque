@@ -163,6 +163,16 @@ const FRENCH: &[(&str, &str)] = &[
     ("undone below", "annulé ensuite"),
     ("added below", "ajouté ensuite"),
     ("Odoo did not apply the adjustment", "Odoo n'a pas appliqué l'ajustement"),
+    ("the stock kept changing in Odoo, try again", "le stock n'arrêtait pas de changer dans Odoo, réessayez"),
+    (
+        "This line belongs to another Odoo database: nothing was changed.",
+        "Cette ligne appartient à une autre base Odoo : rien n'a été modifié.",
+    ),
+    (
+        "Odoo did not answer: the stock may have changed. Check it in Odoo before trying again.",
+        "Odoo n'a pas répondu : le stock a peut-être changé. Vérifiez dans Odoo avant de recommencer.",
+    ),
+    ("maybe changed, check in Odoo", "peut-être modifié, vérifiez dans Odoo"),
     ("no warehouse in Odoo", "aucun entrepôt dans Odoo"),
     ("product not found", "produit introuvable"),
     // Product search, barcodes
