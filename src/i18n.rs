@@ -451,6 +451,7 @@ const DUTCH: &[(&str, &str)] = &[
     ("Find a product", "Een product vinden"),
     ("Words of the name, brand, reference or barcode", "Woorden uit naam, merk, referentie of barcode"),
     ("Brand", "Merk"),
+    ("Type, then pick", "Typ en kies"),
     ("Reference", "Referentie"),
     ("Category", "Categorie"),
     ("All categories", "Alle categorieën"),
