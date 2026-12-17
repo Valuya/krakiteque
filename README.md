@@ -132,8 +132,6 @@ decimal_separator = ","
   own (see [Barcodes](#barcodes)).
 - One program, Windows and Linux, in French or English after the system.
 
-![The window after a scan](docs/window.png)
-
 ## How it prints
 
 - **Windows**: through the Windows spooler (GDI), at the printer's own
